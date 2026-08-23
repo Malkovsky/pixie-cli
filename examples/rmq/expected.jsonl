@@ -1,0 +1,4 @@
+{"id":"whole","line":1,"op":"arg_min","result":[3]}
+{"id":"sections","line":2,"op":"arg_min","result":[3,12,5]}
+{"id":"values","line":3,"op":"min","result":[1,1,1,8]}
+{"id":4,"line":4,"op":"arg_min","result":[6,14]}

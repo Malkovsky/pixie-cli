@@ -1,0 +1,9 @@
+build/
+Testing/
+.vscode/
+CMakeUserPresets.json
+compile_commands.json
+pixie-issues/
+*.gcda
+*.gcno
+*.gcov
