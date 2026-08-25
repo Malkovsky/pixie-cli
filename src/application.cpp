@@ -1,23 +1,29 @@
+#include <pixie/file_archive/implementations.h>
 #include <pixie/io/file_output_sink.h>
 #include <pixie/io/mapped_file.h>
 #include <pixie/rank_select/implementations.h>
 #include <pixie/rmq/implementations.h>
 #include <pixie/serialization.h>
 #include <pixie/storage/read_only_view.h>
+#include <pixie/wavelet_tree/implementations.h>
 #include <pixie_cli/application.h>
 #include <simdjson.h>
+#include <unistd.h>
 
 #include <CLI/CLI.hpp>
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -50,6 +56,7 @@ constexpr int kUsageError = 2;
 constexpr int kInputError = 3;
 constexpr int kRuntimeError = 4;
 constexpr std::string_view kRankImplementationName = "rank-select-support";
+constexpr std::string_view kWaveletImplementationName = "wavelet-tree-index";
 
 class InvalidInput : public std::runtime_error {
  public:
@@ -58,7 +65,9 @@ class InvalidInput : public std::runtime_error {
 
 enum class OutputFormat { kJson, kJsonLines, kText };
 enum class ArtifactLoadMode { kRam, kMmap };
-enum class QueryFamily { kRankSelect, kRmq };
+enum class WaveletInputType { kUtf8, kBytes, kIntegers };
+enum class WaveletOutputType { kIntegers, kUtf8 };
+enum class QueryFamily { kRankSelect, kRmq, kWaveletTree, kFileArchive };
 enum class QueryOperation {
   kAccess,
   kRank1,
@@ -67,6 +76,10 @@ enum class QueryOperation {
   kSelect0,
   kArgMin,
   kMin,
+  kRank,
+  kSelect,
+  kSegment,
+  kExtract,
 };
 
 constexpr std::string_view OperationName(QueryOperation operation) {
@@ -85,6 +98,14 @@ constexpr std::string_view OperationName(QueryOperation operation) {
       return "arg_min";
     case QueryOperation::kMin:
       return "min";
+    case QueryOperation::kRank:
+      return "rank";
+    case QueryOperation::kSelect:
+      return "select";
+    case QueryOperation::kSegment:
+      return "segment";
+    case QueryOperation::kExtract:
+      return "extract";
   }
   throw std::logic_error("unreachable query operation");
 }
@@ -95,15 +116,27 @@ struct PackedBits {
   std::size_t one_count = 0;
 };
 
+struct WaveletData {
+  std::vector<std::uint64_t> symbols;
+  std::size_t alphabet_size = 0;
+};
+
+struct WaveletHistogram {
+  std::vector<std::size_t> symbol_counts;
+  std::size_t alphabet_size = 0;
+};
+
 struct JsonValue {
   using Integer = std::variant<std::int64_t, std::uint64_t>;
   using IntegerArray = std::vector<Integer>;
+  using IntegerArrays = std::vector<IntegerArray>;
   using StringArray = std::vector<std::string>;
   using Storage = std::variant<bool,
                                std::int64_t,
                                std::uint64_t,
                                std::string,
                                IntegerArray,
+                               IntegerArrays,
                                StringArray>;
 
   JsonValue(bool value) : storage(value) {}
@@ -113,6 +146,7 @@ struct JsonValue {
   JsonValue(std::string value) : storage(std::move(value)) {}
   JsonValue(std::string_view value) : storage(std::string(value)) {}
   JsonValue(IntegerArray value) : storage(std::move(value)) {}
+  JsonValue(IntegerArrays value) : storage(std::move(value)) {}
   JsonValue(StringArray value) : storage(std::move(value)) {}
 
   template <class Integer>
@@ -181,6 +215,10 @@ struct Query {
   QueryOperation operation = QueryOperation::kArgMin;
   std::optional<JsonValue> id;
   std::size_t first = 0;
+  std::uint64_t symbol = 0;
+  std::optional<std::uint64_t> separator;
+  std::string path;
+  bool ranges_specified = false;
   std::span<const std::pair<std::size_t, std::size_t>> ranges;
 };
 
@@ -241,6 +279,42 @@ pixie::DeserializationValidation ParseValidationMode(const std::string& mode) {
     return pixie::DeserializationValidation::kFull;
   }
   throw InvalidInput("unsupported validation mode '" + mode + "'");
+}
+
+WaveletInputType ParseWaveletInputType(std::string_view value) {
+  if (value == "utf8") {
+    return WaveletInputType::kUtf8;
+  }
+  if (value == "bytes") {
+    return WaveletInputType::kBytes;
+  }
+  if (value == "integers") {
+    return WaveletInputType::kIntegers;
+  }
+  throw InvalidInput("unsupported wavelet input type '" + std::string(value) +
+                     "'");
+}
+
+WaveletOutputType ParseWaveletOutputType(std::string_view value) {
+  if (value == "integers") {
+    return WaveletOutputType::kIntegers;
+  }
+  if (value == "utf8") {
+    return WaveletOutputType::kUtf8;
+  }
+  throw InvalidInput("unsupported wavelet output type '" + std::string(value) +
+                     "'");
+}
+
+pixie::WaveletTreeBuildType ParseWaveletBuildType(std::string_view value) {
+  if (value == "standard") {
+    return pixie::WaveletTreeBuildType::Standard;
+  }
+  if (value == "huffman") {
+    return pixie::WaveletTreeBuildType::Huffman;
+  }
+  throw InvalidInput("unsupported wavelet build type '" + std::string(value) +
+                     "'");
 }
 
 bool IsBlank(std::string_view line) {
@@ -327,6 +401,257 @@ std::vector<std::int64_t> ReadInt64Values(std::istream& input) {
   return result;
 }
 
+class Utf8Decoder {
+ public:
+  template <class Callback>
+  void Consume(std::uint8_t byte, std::size_t offset, Callback callback) {
+    if (remaining_ == 0) {
+      sequence_offset_ = offset;
+      if (byte <= 0x7fU) {
+        callback(byte);
+      } else if (byte >= 0xc2U && byte <= 0xdfU) {
+        code_point_ = byte & 0x1fU;
+        minimum_ = 0x80U;
+        remaining_ = 1;
+      } else if (byte >= 0xe0U && byte <= 0xefU) {
+        code_point_ = byte & 0x0fU;
+        minimum_ = 0x800U;
+        remaining_ = 2;
+      } else if (byte >= 0xf0U && byte <= 0xf4U) {
+        code_point_ = byte & 0x07U;
+        minimum_ = 0x10000U;
+        remaining_ = 3;
+      } else {
+        Fail(offset);
+      }
+      return;
+    }
+
+    if ((byte & 0xc0U) != 0x80U) {
+      Fail(offset);
+    }
+    code_point_ = (code_point_ << 6U) | (byte & 0x3fU);
+    --remaining_;
+    if (remaining_ != 0) {
+      return;
+    }
+    if (code_point_ < minimum_ || code_point_ > 0x10ffffU ||
+        (code_point_ >= 0xd800U && code_point_ <= 0xdfffU)) {
+      Fail(sequence_offset_);
+    }
+    callback(code_point_);
+  }
+
+  void Finish() const {
+    if (remaining_ != 0) {
+      throw InvalidInput("invalid UTF-8 sequence at byte offset " +
+                         std::to_string(sequence_offset_) + ": truncated");
+    }
+  }
+
+ private:
+  [[noreturn]] static void Fail(std::size_t offset) {
+    throw InvalidInput("invalid UTF-8 sequence at byte offset " +
+                       std::to_string(offset));
+  }
+
+  std::uint32_t code_point_ = 0;
+  std::uint32_t minimum_ = 0;
+  std::size_t sequence_offset_ = 0;
+  std::uint8_t remaining_ = 0;
+};
+
+template <class Callback>
+void ForEachWaveletSymbol(std::istream& input,
+                          WaveletInputType input_type,
+                          std::uint64_t requested_alphabet_size,
+                          Callback callback) {
+  if (requested_alphabet_size > std::numeric_limits<std::size_t>::max()) {
+    throw InvalidInput("--alphabet-size exceeds size_t");
+  }
+
+  std::size_t symbol_position = 0;
+  const auto append_symbol = [&](std::uint64_t symbol) {
+    if (requested_alphabet_size != 0 && symbol >= requested_alphabet_size) {
+      throw InvalidInput("wavelet symbol " + std::to_string(symbol) +
+                         " at position " + std::to_string(symbol_position) +
+                         " must satisfy symbol < alphabet size " +
+                         std::to_string(requested_alphabet_size));
+    }
+    callback(symbol);
+    if (symbol_position == std::numeric_limits<std::size_t>::max()) {
+      throw InvalidInput("wavelet input contains too many symbols");
+    }
+    ++symbol_position;
+  };
+
+  std::string integer_token;
+  const auto append_integer = [&]() {
+    if (integer_token.empty()) {
+      return;
+    }
+    std::uint64_t value = 0;
+    const char* const begin = integer_token.data();
+    const char* const end = begin + integer_token.size();
+    const auto [position, error] = std::from_chars(begin, end, value, 10);
+    if (error != std::errc() || position != end) {
+      throw InvalidInput("invalid unsigned 64-bit integer '" + integer_token +
+                         "'");
+    }
+    append_symbol(value);
+    integer_token.clear();
+  };
+
+  Utf8Decoder utf8;
+  std::size_t byte_offset = 0;
+  ForEachInputChunk(input, "failed while reading wavelet input",
+                    [&](std::span<const char> chunk) {
+                      for (const char raw_character : chunk) {
+                        const auto byte =
+                            static_cast<std::uint8_t>(raw_character);
+                        if (input_type == WaveletInputType::kBytes) {
+                          append_symbol(byte);
+                        } else if (input_type == WaveletInputType::kUtf8) {
+                          utf8.Consume(byte, byte_offset, append_symbol);
+                        } else if (std::isspace(byte) != 0) {
+                          append_integer();
+                        } else {
+                          integer_token.push_back(static_cast<char>(byte));
+                        }
+                        ++byte_offset;
+                      }
+                    });
+  if (input_type == WaveletInputType::kUtf8) {
+    utf8.Finish();
+  } else if (input_type == WaveletInputType::kIntegers) {
+    append_integer();
+  }
+}
+
+WaveletData ReadWaveletData(std::istream& input,
+                            WaveletInputType input_type,
+                            std::uint64_t requested_alphabet_size) {
+  WaveletData result;
+  std::uint64_t maximum_symbol = 0;
+  ForEachWaveletSymbol(input, input_type, requested_alphabet_size,
+                       [&](std::uint64_t symbol) {
+                         maximum_symbol = std::max(maximum_symbol, symbol);
+                         result.symbols.push_back(symbol);
+                       });
+
+  if (requested_alphabet_size != 0) {
+    result.alphabet_size = static_cast<std::size_t>(requested_alphabet_size);
+  } else if (!result.symbols.empty()) {
+    if (maximum_symbol >= std::numeric_limits<std::size_t>::max()) {
+      throw InvalidInput("cannot infer alphabet size because maximum symbol " +
+                         std::to_string(maximum_symbol) +
+                         " cannot be incremented");
+    }
+    result.alphabet_size = static_cast<std::size_t>(maximum_symbol + 1U);
+  }
+  return result;
+}
+
+WaveletHistogram CountWaveletSymbols(std::istream& input,
+                                     WaveletInputType input_type,
+                                     std::uint64_t requested_alphabet_size) {
+  WaveletHistogram result;
+  if (requested_alphabet_size != 0) {
+    if (requested_alphabet_size > std::numeric_limits<std::size_t>::max()) {
+      throw InvalidInput("--alphabet-size exceeds size_t");
+    }
+    result.symbol_counts.resize(
+        static_cast<std::size_t>(requested_alphabet_size));
+  }
+
+  ForEachWaveletSymbol(
+      input, input_type, requested_alphabet_size, [&](std::uint64_t symbol) {
+        if (requested_alphabet_size == 0) {
+          if (symbol >= std::numeric_limits<std::size_t>::max()) {
+            throw InvalidInput(
+                "cannot infer alphabet size because maximum symbol " +
+                std::to_string(symbol) + " cannot be incremented");
+          }
+          const std::size_t required_size =
+              static_cast<std::size_t>(symbol) + 1;
+          if (result.symbol_counts.size() < required_size) {
+            result.symbol_counts.resize(required_size);
+          }
+        }
+        std::size_t& count =
+            result.symbol_counts[static_cast<std::size_t>(symbol)];
+        if (count == std::numeric_limits<std::size_t>::max()) {
+          throw InvalidInput("wavelet symbol count exceeds size_t");
+        }
+        ++count;
+      });
+  result.alphabet_size = result.symbol_counts.size();
+  return result;
+}
+
+class TemporaryWaveletInput {
+ public:
+  explicit TemporaryWaveletInput(std::istream& input) {
+    std::string path_template =
+        (std::filesystem::temp_directory_path() / "pixie-wt-input-XXXXXX")
+            .string();
+    std::vector<char> mutable_path(path_template.begin(), path_template.end());
+    mutable_path.push_back('\0');
+    const int descriptor = ::mkstemp(mutable_path.data());
+    if (descriptor == -1) {
+      throw InvalidInput(
+          "cannot create temporary wavelet input: " +
+          std::error_code(errno, std::generic_category()).message());
+    }
+    path_ = mutable_path.data();
+    if (::close(descriptor) != 0) {
+      const std::string message =
+          std::error_code(errno, std::generic_category()).message();
+      Remove();
+      throw InvalidInput("cannot close temporary wavelet input: " + message);
+    }
+
+    try {
+      std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+      if (!output) {
+        throw InvalidInput("cannot open temporary wavelet input");
+      }
+      ForEachInputChunk(input, "failed while reading wavelet input from stdin",
+                        [&](std::span<const char> chunk) {
+                          output.write(
+                              chunk.data(),
+                              static_cast<std::streamsize>(chunk.size()));
+                          if (!output) {
+                            throw InvalidInput(
+                                "failed while writing temporary wavelet input");
+                          }
+                        });
+      output.close();
+      if (!output) {
+        throw InvalidInput("failed while closing temporary wavelet input");
+      }
+    } catch (...) {
+      Remove();
+      throw;
+    }
+  }
+
+  TemporaryWaveletInput(const TemporaryWaveletInput&) = delete;
+  TemporaryWaveletInput& operator=(const TemporaryWaveletInput&) = delete;
+
+  ~TemporaryWaveletInput() { Remove(); }
+
+  const std::string& path() const { return path_; }
+
+ private:
+  void Remove() noexcept {
+    std::error_code ignored;
+    std::filesystem::remove(path_, ignored);
+  }
+
+  std::string path_;
+};
+
 std::vector<std::byte> ReadBinaryInput(const std::string& path,
                                        std::istream& standard_input) {
   std::ifstream file;
@@ -410,7 +735,7 @@ std::string IndexedFieldName(std::string_view field,
   return result;
 }
 
-std::size_t ReadIndexValue(
+std::uint64_t ReadUint64Value(
     simdjson::ondemand::value value,
     std::string_view field,
     std::size_t line,
@@ -443,6 +768,56 @@ std::size_t ReadIndexValue(
                          IndexedFieldName(field, outer_index, inner_index) +
                          "' must be an integer");
   }
+  return unsigned_value;
+}
+
+std::uint64_t ReadWaveletSymbol(simdjson::ondemand::value value,
+                                std::string_view field,
+                                std::size_t line) {
+  if (value.type() == simdjson::ondemand::json_type::number) {
+    return ReadUint64Value(value, field, line);
+  }
+  const auto fail = [field, line]() -> void {
+    throw InvalidInput("query line " + std::to_string(line) + " field '" +
+                       std::string(field) +
+                       "' must be an unsigned integer or a UTF-8 string "
+                       "containing exactly one Unicode code point");
+  };
+  if (value.type() != simdjson::ondemand::json_type::string) {
+    fail();
+  }
+
+  std::optional<std::uint64_t> symbol;
+  Utf8Decoder decoder;
+  try {
+    const std::string_view encoded = value.get_string();
+    for (std::size_t offset = 0; offset < encoded.size(); ++offset) {
+      decoder.Consume(static_cast<std::uint8_t>(encoded[offset]), offset,
+                      [&](std::uint64_t code_point) {
+                        if (symbol.has_value()) {
+                          fail();
+                        }
+                        symbol = code_point;
+                      });
+    }
+    decoder.Finish();
+  } catch (const InvalidInput&) {
+    fail();
+  }
+  if (!symbol.has_value()) {
+    fail();
+  }
+  return *symbol;
+}
+
+std::size_t ReadIndexValue(
+    simdjson::ondemand::value value,
+    std::string_view field,
+    std::size_t line,
+    std::size_t outer_index = std::numeric_limits<std::size_t>::max(),
+    std::size_t inner_index = std::numeric_limits<std::size_t>::max()) {
+  const std::uint64_t unsigned_value =
+      ReadUint64Value(value, field, line, outer_index, inner_index);
   if (unsigned_value > std::numeric_limits<std::size_t>::max()) {
     throw InvalidInput("query line " + std::to_string(line) + " field '" +
                        IndexedFieldName(field, outer_index, inner_index) +
@@ -473,13 +848,16 @@ JsonValue ReadId(simdjson::ondemand::value value, std::size_t line) {
   throw std::logic_error("unreachable JSON number type");
 }
 
-enum QueryField : std::uint8_t {
+enum QueryField : std::uint16_t {
   kIdField = 1U << 0U,
   kOpField = 1U << 1U,
   kPositionField = 1U << 2U,
   kEndField = 1U << 3U,
   kRankField = 1U << 4U,
   kRangesField = 1U << 5U,
+  kSymbolField = 1U << 6U,
+  kSeparatorField = 1U << 7U,
+  kPathField = 1U << 8U,
 };
 
 QueryField ParseQueryField(std::string_view field,
@@ -501,23 +879,51 @@ QueryField ParseQueryField(std::string_view field,
     if (field == "rank") {
       return kRankField;
     }
-  } else if (field == "ranges") {
-    return kRangesField;
+  } else if (family == QueryFamily::kRmq) {
+    if (field == "ranges") {
+      return kRangesField;
+    }
+  } else if (family == QueryFamily::kWaveletTree) {
+    if (field == "symbol") {
+      return kSymbolField;
+    }
+    if (field == "end") {
+      return kEndField;
+    }
+    if (field == "rank") {
+      return kRankField;
+    }
+    if (field == "ranges") {
+      return kRangesField;
+    }
+    if (field == "separator") {
+      return kSeparatorField;
+    }
+  } else {
+    if (field == "path") {
+      return kPathField;
+    }
+    if (field == "ranges") {
+      return kRangesField;
+    }
   }
   throw InvalidInput("query line " + std::to_string(line) +
                      " contains unknown field '" + std::string(field) + "'");
 }
 
-void ValidateFields(std::uint8_t fields,
-                    std::uint8_t allowed,
+void ValidateFields(std::uint16_t fields,
+                    std::uint16_t allowed,
                     std::size_t line) {
-  constexpr std::array<std::pair<QueryField, std::string_view>, 6> names = {{
+  constexpr std::array<std::pair<QueryField, std::string_view>, 9> names = {{
       {kEndField, "end"},
       {kIdField, "id"},
       {kOpField, "op"},
+      {kPathField, "path"},
       {kPositionField, "position"},
       {kRangesField, "ranges"},
       {kRankField, "rank"},
+      {kSeparatorField, "separator"},
+      {kSymbolField, "symbol"},
   }};
   for (const auto& [bit, name] : names) {
     if ((fields & bit) != 0U && (allowed & bit) == 0U) {
@@ -555,10 +961,13 @@ Query ParseQuery(simdjson::ondemand::parser& parser,
     std::optional<std::size_t> position;
     std::optional<std::size_t> end;
     std::optional<std::size_t> rank;
+    std::optional<std::uint64_t> symbol;
+    std::optional<std::uint64_t> separator;
+    std::optional<std::string> path;
     std::string_view operation_name;
     bool has_op = false;
     bool has_ranges = false;
-    std::uint8_t fields = 0;
+    std::uint16_t fields = 0;
 
     for (simdjson::ondemand::field field : document.get_object()) {
       const std::string_view name = field.unescaped_key();
@@ -580,6 +989,16 @@ Query ParseQuery(simdjson::ondemand::parser& parser,
         end = ReadIndexValue(value, "end", line_number);
       } else if (field_bit == kRankField) {
         rank = ReadIndexValue(value, "rank", line_number);
+      } else if (field_bit == kSymbolField) {
+        symbol = ReadWaveletSymbol(value, "symbol", line_number);
+      } else if (field_bit == kSeparatorField) {
+        separator = ReadWaveletSymbol(value, "separator", line_number);
+      } else if (field_bit == kPathField) {
+        if (value.type() != simdjson::ondemand::json_type::string) {
+          throw InvalidInput("query line " + std::to_string(line_number) +
+                             " field 'path' must be a string");
+        }
+        path = std::string(std::string_view(value.get_string()));
       } else if (field_bit == kRangesField) {
         has_ranges = true;
         ranges.clear();
@@ -631,6 +1050,65 @@ Query ParseQuery(simdjson::ondemand::parser& parser,
         throw InvalidInput("query line " + std::to_string(line_number) +
                            " field 'ranges' must not be empty");
       }
+      query.ranges = ranges;
+      return query;
+    }
+
+    if (family == QueryFamily::kWaveletTree) {
+      RequireField(has_op, "op", line_number);
+      if (operation_name == "rank") {
+        query.operation = QueryOperation::kRank;
+        ValidateFields(fields, kIdField | kOpField | kSymbolField | kEndField,
+                       line_number);
+        RequireField(symbol.has_value(), "symbol", line_number);
+        RequireField(end.has_value(), "end", line_number);
+        query.symbol = *symbol;
+        query.first = *end;
+      } else if (operation_name == "select") {
+        query.operation = QueryOperation::kSelect;
+        ValidateFields(fields, kIdField | kOpField | kSymbolField | kRankField,
+                       line_number);
+        RequireField(symbol.has_value(), "symbol", line_number);
+        RequireField(rank.has_value(), "rank", line_number);
+        query.symbol = *symbol;
+        query.first = *rank;
+      } else if (operation_name == "segment") {
+        query.operation = QueryOperation::kSegment;
+        ValidateFields(fields,
+                       kIdField | kOpField | kRangesField | kSeparatorField,
+                       line_number);
+        RequireField(has_ranges, "ranges", line_number);
+        if (ranges.empty()) {
+          throw InvalidInput("query line " + std::to_string(line_number) +
+                             " field 'ranges' must not be empty");
+        }
+        query.ranges = ranges;
+        query.separator = separator;
+      } else {
+        throw InvalidInput("query line " + std::to_string(line_number) +
+                           " has unsupported wavelet-tree operation '" +
+                           std::string(operation_name) + "'");
+      }
+      return query;
+    }
+
+    if (family == QueryFamily::kFileArchive) {
+      RequireField(has_op, "op", line_number);
+      if (operation_name != "extract") {
+        throw InvalidInput("query line " + std::to_string(line_number) +
+                           " has unsupported archive operation '" +
+                           std::string(operation_name) + "'");
+      }
+      query.operation = QueryOperation::kExtract;
+      ValidateFields(fields, kIdField | kOpField | kPathField | kRangesField,
+                     line_number);
+      RequireField(path.has_value(), "path", line_number);
+      if (has_ranges && ranges.empty()) {
+        throw InvalidInput("query line " + std::to_string(line_number) +
+                           " field 'ranges' must not be empty");
+      }
+      query.path = std::move(*path);
+      query.ranges_specified = has_ranges;
       query.ranges = ranges;
       return query;
     }
@@ -722,6 +1200,28 @@ void AppendIntegerArray(simdjson::builder::string_builder& builder,
   builder.end_array();
 }
 
+void AppendIntegerArrays(simdjson::builder::string_builder& builder,
+                         const JsonValue::IntegerArrays& arrays,
+                         bool pretty,
+                         std::size_t depth) {
+  builder.start_array();
+  for (std::size_t index = 0; index < arrays.size(); ++index) {
+    if (index != 0) {
+      builder.append_comma();
+    }
+    if (pretty) {
+      builder.append_raw("\n");
+      AppendIndent(builder, depth + 1);
+    }
+    AppendIntegerArray(builder, arrays[index], pretty, depth + 1);
+  }
+  if (pretty && !arrays.empty()) {
+    builder.append_raw("\n");
+    AppendIndent(builder, depth);
+  }
+  builder.end_array();
+}
+
 void AppendJsonValue(simdjson::builder::string_builder& builder,
                      const JsonValue& value,
                      bool pretty,
@@ -733,6 +1233,8 @@ void AppendJsonValue(simdjson::builder::string_builder& builder,
           builder.escape_and_append_with_quotes(item);
         } else if constexpr (std::is_same_v<Item, JsonValue::IntegerArray>) {
           AppendIntegerArray(builder, item, pretty, depth);
+        } else if constexpr (std::is_same_v<Item, JsonValue::IntegerArrays>) {
+          AppendIntegerArrays(builder, item, pretty, depth);
         } else if constexpr (std::is_same_v<Item, JsonValue::StringArray>) {
           builder.start_array();
           for (std::size_t index = 0; index < item.size(); ++index) {
@@ -995,6 +1497,227 @@ JsonValue ExecuteNaiveRankQuery(const Query& query, const PackedBits& bits) {
   throw std::logic_error("validated select query has no naive answer");
 }
 
+struct SegmentLayout {
+  std::size_t range_limit = 0;
+  std::size_t separator_occurrences = 0;
+};
+
+template <class Index>
+SegmentLayout GetSegmentLayout(const Query& query, const Index& index) {
+  const std::size_t size = index.size();
+  if (!query.separator.has_value()) {
+    return {.range_limit = size};
+  }
+  if (size == 0) {
+    return {};
+  }
+
+  const std::uint64_t separator = *query.separator;
+  const std::size_t occurrences = index.rank(separator, size);
+  const bool ends_with_separator =
+      occurrences != index.rank(separator, size - 1);
+  return {.range_limit =
+              occurrences + static_cast<std::size_t>(!ends_with_separator),
+          .separator_occurrences = occurrences};
+}
+
+template <class Index>
+std::size_t ResolveSegmentBoundary(const Query& query,
+                                   const Index& index,
+                                   const SegmentLayout& layout,
+                                   std::size_t boundary) {
+  if (!query.separator.has_value() || boundary == 0) {
+    return boundary;
+  }
+  if (boundary > layout.separator_occurrences) {
+    return index.size();
+  }
+  if (*query.separator == 0 && layout.separator_occurrences == index.size()) {
+    // Pixie's rootless all-zero representation has no select metadata.
+    return boundary;
+  }
+  return index.select(*query.separator, boundary) + 1;
+}
+
+template <class Index>
+void ValidateWaveletQuery(const Query& query, const Index& index) {
+  const std::size_t size = index.size();
+  if (query.operation == QueryOperation::kRank) {
+    if (query.first > size) {
+      throw InvalidInput("query line " + std::to_string(query.line) + " end " +
+                         std::to_string(query.first) +
+                         " must satisfy 0 <= end <= " + std::to_string(size));
+    }
+    return;
+  }
+  if (query.operation == QueryOperation::kSelect) {
+    if (query.first == 0) {
+      throw InvalidInput("query line " + std::to_string(query.line) +
+                         " select rank must be one-based");
+    }
+    const std::size_t occurrences = index.rank(query.symbol, size);
+    if (query.first > occurrences) {
+      throw InvalidInput("query line " + std::to_string(query.line) +
+                         " select rank " + std::to_string(query.first) +
+                         " for symbol " + std::to_string(query.symbol) +
+                         " exceeds its occurrence count " +
+                         std::to_string(occurrences));
+    }
+    return;
+  }
+  const SegmentLayout layout = GetSegmentLayout(query, index);
+  for (const auto& [left, right] : query.ranges) {
+    if (left <= right && right <= layout.range_limit) {
+      continue;
+    }
+    const std::string coordinate_name =
+        query.separator.has_value() ? "record count " : "size ";
+    throw InvalidInput(
+        "query line " + std::to_string(query.line) + " segment range [" +
+        std::to_string(left) + ", " + std::to_string(right) +
+        ") must satisfy 0 <= left <= right <= " + coordinate_name +
+        std::to_string(layout.range_limit));
+  }
+}
+
+std::string EncodeUtf8Segment(const Query& query,
+                              std::size_t range_index,
+                              std::span<const std::uint64_t> segment) {
+  std::string encoded;
+  encoded.reserve(segment.size());
+  for (std::size_t position = 0; position < segment.size(); ++position) {
+    const std::uint64_t symbol = segment[position];
+    if (symbol > 0x10ffffU || (symbol >= 0xd800U && symbol <= 0xdfffU)) {
+      throw InvalidInput("query line " + std::to_string(query.line) +
+                         " segment range " + std::to_string(range_index) +
+                         " symbol " + std::to_string(symbol) +
+                         " at result position " + std::to_string(position) +
+                         " is not a Unicode scalar value");
+    }
+    if (symbol <= 0x7fU) {
+      encoded.push_back(static_cast<char>(symbol));
+    } else if (symbol <= 0x7ffU) {
+      encoded.push_back(static_cast<char>(0xc0U | (symbol >> 6U)));
+      encoded.push_back(static_cast<char>(0x80U | (symbol & 0x3fU)));
+    } else if (symbol <= 0xffffU) {
+      encoded.push_back(static_cast<char>(0xe0U | (symbol >> 12U)));
+      encoded.push_back(static_cast<char>(0x80U | ((symbol >> 6U) & 0x3fU)));
+      encoded.push_back(static_cast<char>(0x80U | (symbol & 0x3fU)));
+    } else {
+      encoded.push_back(static_cast<char>(0xf0U | (symbol >> 18U)));
+      encoded.push_back(static_cast<char>(0x80U | ((symbol >> 12U) & 0x3fU)));
+      encoded.push_back(static_cast<char>(0x80U | ((symbol >> 6U) & 0x3fU)));
+      encoded.push_back(static_cast<char>(0x80U | (symbol & 0x3fU)));
+    }
+  }
+  return encoded;
+}
+
+template <class Index>
+JsonValue ExecuteWaveletQuery(
+    const Query& query,
+    const Index& index,
+    WaveletOutputType output_type = WaveletOutputType::kIntegers) {
+  if (query.operation == QueryOperation::kRank) {
+    return index.rank(query.symbol, query.first);
+  }
+  if (query.operation == QueryOperation::kSelect) {
+    return index.select(query.symbol, query.first);
+  }
+
+  const bool all_zeroes =
+      index.size() != 0 && index.rank(0, index.size()) == index.size();
+  const SegmentLayout layout = GetSegmentLayout(query, index);
+  if (output_type == WaveletOutputType::kUtf8) {
+    JsonValue::StringArray results;
+    results.reserve(query.ranges.size());
+    for (std::size_t range_index = 0; range_index < query.ranges.size();
+         ++range_index) {
+      const auto [range_left, range_right] = query.ranges[range_index];
+      const std::size_t left =
+          ResolveSegmentBoundary(query, index, layout, range_left);
+      const std::size_t right =
+          ResolveSegmentBoundary(query, index, layout, range_right);
+      std::vector<std::uint64_t> segment;
+      // Pixie's rootless one-symbol representation cannot reconstruct ranges.
+      if (all_zeroes) {
+        segment.assign(right - left, 0);
+      } else {
+        segment = index.get_segment(left, right);
+      }
+      results.push_back(EncodeUtf8Segment(query, range_index, segment));
+    }
+    return results;
+  }
+  JsonValue::IntegerArrays results;
+  results.reserve(query.ranges.size());
+  for (const auto& [range_left, range_right] : query.ranges) {
+    const std::size_t left =
+        ResolveSegmentBoundary(query, index, layout, range_left);
+    const std::size_t right =
+        ResolveSegmentBoundary(query, index, layout, range_right);
+    std::vector<std::uint64_t> segment;
+    if (all_zeroes) {
+      segment.assign(right - left, 0);
+    } else {
+      segment = index.get_segment(left, right);
+    }
+    JsonValue::IntegerArray symbols;
+    symbols.reserve(segment.size());
+    for (const std::uint64_t symbol : segment) {
+      symbols.emplace_back(symbol);
+    }
+    results.push_back(std::move(symbols));
+  }
+  return results;
+}
+
+JsonValue ExecuteNaiveWaveletQuery(const Query& query,
+                                   std::span<const std::uint64_t> symbols) {
+  if (query.operation == QueryOperation::kRank) {
+    return static_cast<std::size_t>(std::count(
+        symbols.begin(), symbols.begin() + query.first, query.symbol));
+  }
+  if (query.operation == QueryOperation::kSelect) {
+    std::size_t remaining = query.first;
+    for (std::size_t position = 0; position < symbols.size(); ++position) {
+      if (symbols[position] == query.symbol && --remaining == 0) {
+        return position;
+      }
+    }
+    throw std::logic_error("validated wavelet select query has no answer");
+  }
+  std::vector<std::size_t> record_boundaries;
+  if (query.separator.has_value()) {
+    record_boundaries.push_back(0);
+    for (std::size_t position = 0; position < symbols.size(); ++position) {
+      if (symbols[position] == *query.separator) {
+        record_boundaries.push_back(position + 1);
+      }
+    }
+    if (!symbols.empty() && record_boundaries.back() != symbols.size()) {
+      record_boundaries.push_back(symbols.size());
+    }
+  }
+  JsonValue::IntegerArrays results;
+  results.reserve(query.ranges.size());
+  for (const auto& [range_left, range_right] : query.ranges) {
+    const std::size_t left = query.separator.has_value()
+                                 ? record_boundaries[range_left]
+                                 : range_left;
+    const std::size_t right = query.separator.has_value()
+                                  ? record_boundaries[range_right]
+                                  : range_right;
+    JsonValue::IntegerArray result;
+    result.reserve(right - left);
+    for (std::size_t position = left; position < right; ++position) {
+      result.emplace_back(symbols[position]);
+    }
+    results.push_back(std::move(result));
+  }
+  return results;
+}
+
 class RmqIndex {
  public:
   virtual ~RmqIndex() = default;
@@ -1096,7 +1819,7 @@ std::unique_ptr<RmqIndex> MakeRmqIndex(std::string_view name,
 using SerializableRmq = pixie::rmq::CartesianHybridBTree<std::int64_t>;
 constexpr std::array<std::uint8_t, 8> kSerializableRmqMagic = {
     'P', 'I', 'X', 'I', 'E', 'R', 'M', 'Q'};
-constexpr std::uint32_t kSerializableRmqVersion = 1;
+constexpr std::uint32_t kSerializableRmqVersion = 4;
 constexpr std::size_t kSerializableRmqHeaderBytes = 48;
 constexpr std::size_t kSerializableRmqLeafSize = 512;
 
@@ -1242,6 +1965,35 @@ void WriteComparisonSuccess(std::ostream& output,
                           {"queries", query_count},
                           {"status", "match"}};
   WriteObject(output, format, result, {"status", "queries", "implementations"});
+}
+
+void WriteWaveletComparisonMismatch(std::ostream& output,
+                                    OutputFormat format,
+                                    const Query& query,
+                                    std::string_view build_type,
+                                    JsonValue actual,
+                                    JsonValue expected) {
+  JsonObject result{
+      {"actual", std::move(actual)},          {"build_type", build_type},
+      {"expected", std::move(expected)},      {"line", query.line},
+      {"op", OperationName(query.operation)}, {"status", "mismatch"}};
+  if (query.id.has_value()) {
+    result.Set("id", *query.id);
+  }
+  WriteObject(output, format, result,
+              {"status", "line", "op", "build_type", "expected", "actual"});
+}
+
+void WriteWaveletComparisonSuccess(
+    std::ostream& output,
+    OutputFormat format,
+    std::size_t query_count,
+    const std::vector<std::string>& build_types) {
+  JsonValue::StringArray values(build_types.begin(), build_types.end());
+  const JsonObject result{{"build_types", std::move(values)},
+                          {"queries", query_count},
+                          {"status", "match"}};
+  WriteObject(output, format, result, {"status", "queries", "build_types"});
 }
 
 void ValidateInputStreams(const std::string& data_path,
@@ -1596,8 +2348,567 @@ int HandleRmqCompare(const std::string& data_path,
   return kSuccess;
 }
 
+template <class Index>
+int QueryWaveletIndex(const std::string& query_path,
+                      const std::string& format_name,
+                      WaveletOutputType output_type,
+                      const Index& index,
+                      std::istream& standard_input,
+                      std::ostream& output) {
+  InputSource query_source(query_path, standard_input);
+  const OutputFormat format = ParseOutputFormat(format_name);
+  ForEachQuery(query_source.stream(), QueryFamily::kWaveletTree,
+               [&](const Query& query) {
+                 ValidateWaveletQuery(query, index);
+                 WriteQueryResult(
+                     output, format, query,
+                     ExecuteWaveletQuery(query, index, output_type));
+                 return true;
+               });
+  return kSuccess;
+}
+
+int HandleWaveletBuild(const std::string& data_path,
+                       const std::string& output_path,
+                       const std::string& input_type_name,
+                       std::uint64_t requested_alphabet_size,
+                       const std::string& build_type_name,
+                       std::istream& standard_input) {
+  ValidateArtifactOutput(data_path, output_path);
+  const WaveletInputType input_type = ParseWaveletInputType(input_type_name);
+  std::unique_ptr<TemporaryWaveletInput> temporary_input;
+  std::string replayable_path = data_path;
+  if (data_path == "-") {
+    temporary_input = std::make_unique<TemporaryWaveletInput>(standard_input);
+    replayable_path = temporary_input->path();
+  }
+
+  InputSource histogram_source(replayable_path, standard_input);
+  const WaveletHistogram histogram = CountWaveletSymbols(
+      histogram_source.stream(), input_type, requested_alphabet_size);
+  const pixie::WaveletTree<std::uint64_t> index(
+      histogram.alphabet_size, histogram.symbol_counts,
+      [&](auto emit_symbol) {
+        InputSource symbol_source(replayable_path, standard_input);
+        ForEachWaveletSymbol(symbol_source.stream(), input_type,
+                             histogram.alphabet_size, emit_symbol);
+      },
+      ParseWaveletBuildType(build_type_name));
+  WriteArtifact(output_path, index);
+  return kSuccess;
+}
+
+int HandleWaveletQuery(const std::string& data_path,
+                       const std::string& query_path,
+                       const std::string& index_path,
+                       const std::string& input_type_name,
+                       std::uint64_t requested_alphabet_size,
+                       const std::string& build_type_name,
+                       const std::string& load_mode_name,
+                       const std::string& validation_mode_name,
+                       const std::string& output_type_name,
+                       const std::string& format_name,
+                       std::istream& standard_input,
+                       std::ostream& output) {
+  if (data_path.empty() == index_path.empty()) {
+    throw InvalidInput(
+        "wavelet-tree query requires exactly one of --data or "
+        "--index");
+  }
+  ValidateInputStreams(data_path, query_path, index_path);
+  const WaveletOutputType output_type =
+      ParseWaveletOutputType(output_type_name);
+  if (!data_path.empty()) {
+    InputSource data_source(data_path, standard_input);
+    WaveletData data = ReadWaveletData(data_source.stream(),
+                                       ParseWaveletInputType(input_type_name),
+                                       requested_alphabet_size);
+    const pixie::WaveletTree<std::uint64_t> index(
+        data.alphabet_size, data.symbols,
+        ParseWaveletBuildType(build_type_name));
+    return QueryWaveletIndex(query_path, format_name, output_type, index,
+                             standard_input, output);
+  }
+
+  const ArtifactLoadMode load_mode = ParseArtifactLoadMode(load_mode_name);
+  const pixie::DeserializationValidation validation =
+      ParseValidationMode(validation_mode_name);
+  return WithArtifactBytes(
+      index_path, load_mode, standard_input,
+      [&](std::span<const std::byte> bytes) {
+        pixie::BinaryReader reader(bytes);
+        const pixie::WaveletTreeView<std::uint64_t> index =
+            pixie::WaveletTreeView<std::uint64_t>::deserialize(reader,
+                                                               validation);
+        RequireCompleteArtifact(reader);
+        return QueryWaveletIndex(query_path, format_name, output_type, index,
+                                 standard_input, output);
+      });
+}
+
+int HandleWaveletInspect(const std::string& archive_path,
+                         const std::string& format_name,
+                         std::istream& standard_input,
+                         std::ostream& output) {
+  if (archive_path == "-") {
+    throw InvalidInput("wavelet-tree inspection requires a named archive file");
+  }
+  return WithArtifactBytes(
+      archive_path, ArtifactLoadMode::kMmap, standard_input,
+      [&](std::span<const std::byte> bytes) {
+        pixie::BinaryReader reader(bytes);
+        const pixie::WaveletTreeView<std::uint64_t> index =
+            pixie::WaveletTreeView<std::uint64_t>::deserialize(
+                reader, pixie::DeserializationValidation::kFull);
+        RequireCompleteArtifact(reader);
+        const JsonObject inspection{
+            {"archive_bytes", bytes.size()},
+            {"family", "wavelet-tree"},
+            {"implementation", kWaveletImplementationName},
+            {"size", index.size()},
+            {"structurally_valid", true}};
+        WriteObject(output, ParseOutputFormat(format_name), inspection,
+                    {"family", "implementation", "size", "archive_bytes",
+                     "structurally_valid"});
+        return kSuccess;
+      });
+}
+
+int HandleWaveletCompare(const std::string& data_path,
+                         const std::string& query_path,
+                         const std::string& input_type_name,
+                         std::uint64_t requested_alphabet_size,
+                         const std::string& format_name,
+                         const std::vector<std::string>& build_types,
+                         std::istream& standard_input,
+                         std::ostream& output,
+                         std::ostream& error) {
+  ValidateInputStreams(data_path, query_path);
+  std::unordered_set<std::string> seen;
+  for (const std::string& build_type : build_types) {
+    if (!seen.insert(build_type).second) {
+      throw InvalidInput("build type '" + build_type +
+                         "' was specified more than once");
+    }
+  }
+
+  InputSource data_source(data_path, standard_input);
+  WaveletData data = ReadWaveletData(data_source.stream(),
+                                     ParseWaveletInputType(input_type_name),
+                                     requested_alphabet_size);
+  std::vector<std::pair<std::string, pixie::WaveletTree<std::uint64_t>>>
+      indexes;
+  indexes.reserve(build_types.size());
+  for (const std::string& build_type : build_types) {
+    indexes.emplace_back(build_type, pixie::WaveletTree<std::uint64_t>(
+                                         data.alphabet_size, data.symbols,
+                                         ParseWaveletBuildType(build_type)));
+  }
+
+  InputSource query_source(query_path, standard_input);
+  const OutputFormat format = ParseOutputFormat(format_name);
+  bool mismatch = false;
+  std::size_t query_count = 0;
+  ForEachQuery(query_source.stream(), QueryFamily::kWaveletTree,
+               [&](const Query& query) {
+                 ValidateWaveletQuery(query, indexes.front().second);
+                 const JsonValue expected =
+                     ExecuteNaiveWaveletQuery(query, data.symbols);
+                 query_count += query.operation == QueryOperation::kSegment
+                                    ? query.ranges.size()
+                                    : 1;
+                 for (const auto& [build_type, index] : indexes) {
+                   const JsonValue actual = ExecuteWaveletQuery(query, index);
+                   if (actual == expected) {
+                     continue;
+                   }
+                   WriteWaveletComparisonMismatch(output, format, query,
+                                                  build_type, actual, expected);
+                   error << "comparison mismatch at query line " << query.line
+                         << " for build type " << build_type << '\n';
+                   mismatch = true;
+                   break;
+                 }
+                 return !mismatch;
+               });
+  if (mismatch) {
+    return kComparisonMismatch;
+  }
+  WriteWaveletComparisonSuccess(output, format, query_count, build_types);
+  return kSuccess;
+}
+
+std::string EncodeBase64(std::span<const std::byte> bytes) {
+  constexpr std::string_view alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string encoded;
+  encoded.reserve((bytes.size() + 2) / 3 * 4);
+  for (std::size_t offset = 0; offset < bytes.size(); offset += 3) {
+    const std::uint32_t first = std::to_integer<std::uint8_t>(bytes[offset]);
+    const std::uint32_t second =
+        offset + 1 < bytes.size()
+            ? std::to_integer<std::uint8_t>(bytes[offset + 1])
+            : 0;
+    const std::uint32_t third =
+        offset + 2 < bytes.size()
+            ? std::to_integer<std::uint8_t>(bytes[offset + 2])
+            : 0;
+    const std::uint32_t value = (first << 16U) | (second << 8U) | third;
+    encoded.push_back(alphabet[(value >> 18U) & 0x3fU]);
+    encoded.push_back(alphabet[(value >> 12U) & 0x3fU]);
+    encoded.push_back(
+        offset + 1 < bytes.size() ? alphabet[(value >> 6U) & 0x3fU] : '=');
+    encoded.push_back(offset + 2 < bytes.size() ? alphabet[value & 0x3fU]
+                                                : '=');
+  }
+  return encoded;
+}
+
+std::string BytesToString(std::span<const std::byte> bytes) {
+  return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+constexpr std::string_view ArchiveEntryTypeName(
+    pixie::FileArchiveEntryType type) {
+  return type == pixie::FileArchiveEntryType::kRegular ? "regular" : "symlink";
+}
+
+template <class Archive>
+int QueryFileArchive(const std::string& query_path,
+                     const Archive& archive,
+                     std::istream& standard_input,
+                     std::ostream& output) {
+  InputSource query_source(query_path, standard_input);
+  ForEachQuery(
+      query_source.stream(), QueryFamily::kFileArchive,
+      [&](const Query& query) {
+        const std::optional<std::size_t> index = archive.find(query.path);
+        if (!index.has_value()) {
+          throw InvalidInput("query line " + std::to_string(query.line) +
+                             " archive path '" + query.path +
+                             "' was not found");
+        }
+        const pixie::FileArchiveEntry metadata = archive.entry(*index);
+        JsonValue::StringArray results;
+        std::string encoding;
+        if (!query.ranges_specified) {
+          const std::vector<std::byte> bytes = archive.extract(*index);
+          if (metadata.is_text) {
+            encoding = "utf8";
+            results.push_back(BytesToString(bytes));
+          } else {
+            encoding = "base64";
+            results.push_back(EncodeBase64(bytes));
+          }
+        } else {
+          if (metadata.type != pixie::FileArchiveEntryType::kRegular) {
+            throw InvalidInput("query line " + std::to_string(query.line) +
+                               " line ranges require a regular file, but '" +
+                               query.path + "' is a symlink");
+          }
+          if (!metadata.is_text) {
+            throw InvalidInput("query line " + std::to_string(query.line) +
+                               " line ranges require UTF-8 text, but '" +
+                               query.path + "' is binary");
+          }
+          encoding = "utf8";
+          results.reserve(query.ranges.size());
+          for (const auto& [left, right] : query.ranges) {
+            if (left > right || right > metadata.line_count) {
+              throw InvalidInput(
+                  "query line " + std::to_string(query.line) + " range [" +
+                  std::to_string(left) + ", " + std::to_string(right) +
+                  ") must satisfy 0 <= left <= right <= line count " +
+                  std::to_string(metadata.line_count) + " for '" + query.path +
+                  "'");
+            }
+            results.push_back(
+                BytesToString(archive.extract_lines(*index, left, right)));
+          }
+        }
+
+        JsonObject result{{"encoding", encoding},
+                          {"line", query.line},
+                          {"op", "extract"},
+                          {"path", query.path},
+                          {"result", std::move(results)},
+                          {"type", ArchiveEntryTypeName(metadata.type)}};
+        if (query.id.has_value()) {
+          result.Set("id", *query.id);
+        }
+        WriteObject(output, OutputFormat::kJsonLines, result, {});
+        return true;
+      });
+  return kSuccess;
+}
+
+std::vector<std::string> ReadArchiveManifest(std::istream& input,
+                                             std::string_view format) {
+  std::string contents;
+  ForEachInputChunk(input, "failed while reading archive path manifest",
+                    [&](std::span<const char> chunk) {
+                      contents.append(chunk.data(), chunk.size());
+                    });
+  std::vector<std::string> paths;
+  if (format == "lines") {
+    std::size_t begin = 0;
+    while (begin < contents.size()) {
+      const std::size_t end = contents.find('\n', begin);
+      const std::size_t length =
+          end == std::string::npos ? contents.size() - begin : end - begin;
+      if (length == 0) {
+        throw InvalidInput("archive path manifest contains an empty path");
+      }
+      paths.emplace_back(contents.substr(begin, length));
+      if (end == std::string::npos) {
+        break;
+      }
+      begin = end + 1;
+    }
+    return paths;
+  }
+  if (format != "nul") {
+    throw InvalidInput("unsupported archive path-list format '" +
+                       std::string(format) + "'");
+  }
+  if (!contents.empty() && contents.back() != '\0') {
+    throw InvalidInput("NUL archive path manifest must end with NUL");
+  }
+  std::size_t begin = 0;
+  while (begin < contents.size()) {
+    const std::size_t end = contents.find('\0', begin);
+    if (end == begin) {
+      throw InvalidInput("archive path manifest contains an empty path");
+    }
+    paths.emplace_back(contents.substr(begin, end - begin));
+    begin = end + 1;
+  }
+  return paths;
+}
+
+std::string NormalizeArchivePath(const std::string& raw) {
+  if (raw.find('\0') != std::string::npos) {
+    throw InvalidInput("archive paths must not contain NUL bytes");
+  }
+  Utf8Decoder decoder;
+  for (std::size_t offset = 0; offset < raw.size(); ++offset) {
+    decoder.Consume(static_cast<std::uint8_t>(raw[offset]), offset,
+                    [](std::uint32_t) {});
+  }
+  decoder.Finish();
+
+  const std::filesystem::path path(raw);
+  if (path.empty() || path.is_absolute() || path.has_root_path()) {
+    throw InvalidInput("archive path '" + raw + "' must be relative to --root");
+  }
+  const std::filesystem::path normalized = path.lexically_normal();
+  if (normalized.empty() || normalized == ".") {
+    throw InvalidInput("archive path '" + raw +
+                       "' is empty after normalization");
+  }
+  for (const auto& component : normalized) {
+    if (component == "..") {
+      throw InvalidInput("archive path '" + raw + "' must not contain '..'");
+    }
+  }
+  return normalized.generic_string();
+}
+
+template <class Consume>
+void ForEachArchiveFileChunk(const std::filesystem::path& path,
+                             Consume&& consume) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) {
+    throw InvalidInput("cannot open archive input file '" + path.string() +
+                       "'");
+  }
+  ForEachInputChunk(
+      input, "failed while reading archive input file '" + path.string() + "'",
+      [&](std::span<const char> chunk) { consume(std::as_bytes(chunk)); });
+}
+
+std::filesystem::path ResolveArchiveSourcePath(
+    const std::filesystem::path& root,
+    std::string_view normalized) {
+  std::filesystem::path source_path = root;
+  const std::filesystem::path relative_path(normalized);
+  for (auto component = relative_path.begin(); component != relative_path.end();
+       ++component) {
+    source_path /= *component;
+    if (std::next(component) != relative_path.end() &&
+        std::filesystem::is_symlink(
+            std::filesystem::symlink_status(source_path))) {
+      throw InvalidInput("archive path '" + std::string(normalized) +
+                         "' has a symlinked parent component");
+    }
+  }
+  return source_path;
+}
+
+int HandleArchiveBuild(const std::string& root_name,
+                       const std::string& manifest_path,
+                       const std::string& manifest_format,
+                       const std::string& output_path,
+                       const std::string& build_type_name,
+                       std::istream& standard_input) {
+  if (output_path == "-") {
+    throw InvalidInput(
+        "--output requires a named seekable file; stdout is unsupported");
+  }
+  InputSource manifest_source(manifest_path, standard_input);
+  std::vector<std::string> paths =
+      ReadArchiveManifest(manifest_source.stream(), manifest_format);
+  const std::filesystem::path root(root_name);
+  std::error_code error;
+  if (!std::filesystem::is_directory(root, error) || error) {
+    throw InvalidInput("archive root '" + root_name +
+                       "' is not a readable directory");
+  }
+
+  std::unordered_set<std::string> seen;
+  std::vector<pixie::FileArchiveSourceMetadata> sources;
+  sources.reserve(paths.size());
+  try {
+    for (const std::string& raw : paths) {
+      const std::string normalized = NormalizeArchivePath(raw);
+      if (!seen.insert(normalized).second) {
+        throw InvalidInput("archive path '" + normalized +
+                           "' was specified more than once");
+      }
+      const std::filesystem::path source_path =
+          ResolveArchiveSourcePath(root, normalized);
+      const std::filesystem::file_status status =
+          std::filesystem::symlink_status(source_path);
+      pixie::FileArchiveSourceMetadata source;
+      source.path = normalized;
+      source.mode = static_cast<std::uint32_t>(status.permissions() &
+                                               std::filesystem::perms::mask);
+      if (std::filesystem::is_regular_file(status)) {
+        source.type = pixie::FileArchiveEntryType::kRegular;
+      } else if (std::filesystem::is_symlink(status)) {
+        source.type = pixie::FileArchiveEntryType::kSymlink;
+      } else {
+        throw InvalidInput("archive path '" + normalized +
+                           "' is not a regular file or symlink");
+      }
+      sources.push_back(std::move(source));
+    }
+  } catch (const std::filesystem::filesystem_error& exception) {
+    throw InvalidInput("cannot read archive input: " +
+                       std::string(exception.what()));
+  }
+
+  const auto read_source = [&](const pixie::FileArchiveSourceMetadata& source,
+                               auto&& consume) {
+    try {
+      const std::filesystem::path source_path =
+          ResolveArchiveSourcePath(root, source.path);
+      const std::filesystem::file_status status =
+          std::filesystem::symlink_status(source_path);
+      if (source.type == pixie::FileArchiveEntryType::kRegular &&
+          std::filesystem::is_regular_file(status)) {
+        ForEachArchiveFileChunk(source_path, consume);
+        return;
+      }
+      if (source.type == pixie::FileArchiveEntryType::kSymlink &&
+          std::filesystem::is_symlink(status)) {
+        const std::string target =
+            std::filesystem::read_symlink(source_path).native();
+        consume(std::as_bytes(std::span(target.data(), target.size())));
+        return;
+      }
+      throw InvalidInput("archive path '" + source.path +
+                         "' changed type during construction");
+    } catch (const std::filesystem::filesystem_error& exception) {
+      throw InvalidInput("cannot read archive input: " +
+                         std::string(exception.what()));
+    }
+  };
+  const pixie::FileArchive archive(std::move(sources), read_source,
+                                   ParseWaveletBuildType(build_type_name));
+  WriteArtifact(output_path, archive);
+  return kSuccess;
+}
+
+int HandleArchiveQuery(const std::string& index_path,
+                       const std::string& query_path,
+                       const std::string& load_mode_name,
+                       const std::string& validation_mode_name,
+                       std::istream& standard_input,
+                       std::ostream& output) {
+  ValidateInputStreams(index_path, query_path);
+  return WithArtifactBytes(
+      index_path, ParseArtifactLoadMode(load_mode_name), standard_input,
+      [&](std::span<const std::byte> bytes) {
+        pixie::BinaryReader reader(bytes);
+        const pixie::FileArchiveView archive =
+            pixie::FileArchiveView::deserialize(
+                reader, ParseValidationMode(validation_mode_name));
+        RequireCompleteArtifact(reader);
+        return QueryFileArchive(query_path, archive, standard_input, output);
+      });
+}
+
+int HandleArchiveInspect(const std::string& archive_path,
+                         const std::string& format_name,
+                         std::istream& standard_input,
+                         std::ostream& output) {
+  if (archive_path == "-") {
+    throw InvalidInput("archive inspection requires a named archive file");
+  }
+  return WithArtifactBytes(
+      archive_path, ArtifactLoadMode::kMmap, standard_input,
+      [&](std::span<const std::byte> bytes) {
+        pixie::BinaryReader reader(bytes);
+        const pixie::FileArchiveView archive =
+            pixie::FileArchiveView::deserialize(
+                reader, pixie::DeserializationValidation::kFull);
+        RequireCompleteArtifact(reader);
+        std::size_t regular = 0;
+        std::size_t symlinks = 0;
+        std::size_t text = 0;
+        for (std::size_t index = 0; index < archive.size(); ++index) {
+          const pixie::FileArchiveEntry entry = archive.entry(index);
+          regular += entry.type == pixie::FileArchiveEntryType::kRegular;
+          symlinks += entry.type == pixie::FileArchiveEntryType::kSymlink;
+          text += entry.type == pixie::FileArchiveEntryType::kRegular &&
+                  entry.is_text;
+        }
+        const std::size_t metadata_bytes = archive.metadata_bytes();
+        const JsonObject inspection{
+            {"archive_bytes", bytes.size()},
+            {"binary_files", regular - text},
+            {"build_type",
+             archive.build_type() == pixie::WaveletTreeBuildType::Huffman
+                 ? "huffman"
+                 : "standard"},
+            {"family", "archive"},
+            {"file_table_bytes", archive.file_table_bytes()},
+            {"files", archive.size()},
+            {"format_version", archive.format_version()},
+            {"logical_bytes", archive.logical_size_bytes()},
+            {"metadata_bytes", metadata_bytes},
+            {"path_bytes", archive.path_storage_bytes()},
+            {"regular_files", regular},
+            {"structurally_valid", true},
+            {"symlinks", symlinks},
+            {"text_files", text},
+            {"wavelet_tree_bytes", bytes.size() - metadata_bytes}};
+        WriteObject(
+            output, ParseOutputFormat(format_name), inspection,
+            {"family", "format_version", "build_type", "files", "regular_files",
+             "text_files", "binary_files", "symlinks", "logical_bytes",
+             "archive_bytes", "metadata_bytes", "file_table_bytes",
+             "path_bytes", "wavelet_tree_bytes", "structurally_valid"});
+        return kSuccess;
+      });
+}
+
 struct CommandOptions {
   std::string data_path;
+  std::string root_path = ".";
+  std::string files_path = "-";
+  std::string files_format = "lines";
   std::string index_path;
   std::string output_path;
   std::string query_path = "-";
@@ -1606,7 +2917,12 @@ struct CommandOptions {
   std::string select_support = "both";
   std::string validation_mode = "quick";
   std::string implementation = "hybrid-btree";
+  std::string input_type = "utf8";
+  std::string output_type = "integers";
+  std::string build_type = "standard";
+  std::uint64_t alphabet_size = 0;
   std::vector<std::string> implementations;
+  std::vector<std::string> build_types;
 };
 
 void AddDataOption(CLI::App& command, std::string& path) {
@@ -1685,6 +3001,13 @@ int Run(int argc,
   CommandOptions rmq_query_options;
   CommandOptions rmq_inspect_options;
   CommandOptions rmq_compare_options;
+  CommandOptions wavelet_build_options;
+  CommandOptions wavelet_query_options;
+  CommandOptions wavelet_inspect_options;
+  CommandOptions wavelet_compare_options;
+  CommandOptions archive_build_options;
+  CommandOptions archive_query_options;
+  CommandOptions archive_inspect_options;
 
   CLI::App* const rank =
       app.add_subcommand("rank-select", "Packed bit-vector rank/select");
@@ -1800,6 +3123,211 @@ int Run(int argc,
       ->expected(1, -1)
       ->check(CLI::IsMember(rmq_implementations));
 
+  CLI::App* const wavelet =
+      app.add_subcommand("wavelet-tree", "Wavelet-tree sequence index");
+  wavelet->alias("wt");
+  wavelet->require_subcommand(1);
+
+  CLI::App* const wavelet_build =
+      wavelet->add_subcommand("build", "Build a serialized wavelet-tree index");
+  AddDataOption(*wavelet_build, wavelet_build_options.data_path);
+  AddOutputOption(*wavelet_build, wavelet_build_options.output_path);
+  wavelet_build
+      ->add_option("--input-type", wavelet_build_options.input_type,
+                   "Input decoding: utf8, bytes, or integers")
+      ->check(CLI::IsMember({"utf8", "bytes", "integers"}))
+      ->capture_default_str();
+  wavelet_build
+      ->add_option("--alphabet-size", wavelet_build_options.alphabet_size,
+                   "Alphabet size; 0 infers max(symbol)+1")
+      ->capture_default_str();
+  wavelet_build
+      ->add_option("--build-type", wavelet_build_options.build_type,
+                   "Construction type: standard or huffman")
+      ->check(CLI::IsMember({"standard", "huffman"}))
+      ->capture_default_str();
+
+  CLI::App* const wavelet_query =
+      wavelet->add_subcommand("query", "Execute wavelet-tree JSONL queries");
+  wavelet_query->footer(
+      "WAVELET-TREE QUERY SCHEMA (JSONL)\n"
+      "\n"
+      "- rank: {\"op\":\"rank\",\"symbol\":S,\"end\":E} counts S in "
+      "[0, E).\n"
+      "- select: {\"op\":\"select\",\"symbol\":S,\"rank\":R} uses a "
+      "one-based occurrence rank and returns a zero-based position.\n"
+      "- segment: {\"op\":\"segment\",\"ranges\":[[L,R],...]} returns "
+      "one sequence for each range, preserving range order.\n"
+      "- Segment ranges are zero-based and half-open [L, R); the ranges list "
+      "must be non-empty, but an individual range may be empty.\n"
+      "- Optional \"separator\": S makes ranges address records between "
+      "occurrences of S instead of symbol positions. Separators are retained, "
+      "and a trailing separator does not create an extra record.\n"
+      "- S may be an unsigned integer or a UTF-8 string containing exactly "
+      "one Unicode code point.\n"
+      "- \"id\" is an optional string or integer copied to the output.\n"
+      "- --output-type controls segment results: utf8 strings or integer "
+      "arrays (default).\n"
+      "- Unknown fields are rejected.\n"
+      "\n"
+      "Example:\n"
+      "\n"
+      "{\n"
+      "  \"id\": \"prefix-a\",\n"
+      "  \"op\": \"segment\",\n"
+      "  \"separator\": \"\\n\",\n"
+      "  \"ranges\": [\n"
+      "    [0, 3],\n"
+      "    [3, 6]\n"
+      "  ]\n"
+      "}");
+  wavelet_query->get_formatter()->enable_footer_formatting(false);
+  CLI::Option_group* const wavelet_source = wavelet_query->add_option_group(
+      "Source", "Choose source data or an index");
+  CLI::Option* const wavelet_query_data =
+      wavelet_source->add_option("--data", wavelet_query_options.data_path,
+                                 "Input data path, or - for stdin");
+  CLI::Option* const wavelet_query_index = wavelet_source->add_option(
+      "--index", wavelet_query_options.index_path,
+      "Serialized index path, or - for buffered stdin");
+  wavelet_source->require_option(1);
+  AddQueryOptions(*wavelet_query, wavelet_query_options.query_path,
+                  wavelet_query_options.format);
+  wavelet_query
+      ->add_option("--output-type", wavelet_query_options.output_type,
+                   "Segment symbols: integers or utf8")
+      ->check(CLI::IsMember({"integers", "utf8"}))
+      ->capture_default_str();
+  wavelet_query
+      ->add_option("--input-type", wavelet_query_options.input_type,
+                   "Input decoding: utf8, bytes, or integers")
+      ->check(CLI::IsMember({"utf8", "bytes", "integers"}))
+      ->needs(wavelet_query_data)
+      ->capture_default_str();
+  wavelet_query
+      ->add_option("--alphabet-size", wavelet_query_options.alphabet_size,
+                   "Alphabet size; 0 infers max(symbol)+1")
+      ->needs(wavelet_query_data)
+      ->capture_default_str();
+  wavelet_query
+      ->add_option("--build-type", wavelet_query_options.build_type,
+                   "Construction type: standard or huffman")
+      ->check(CLI::IsMember({"standard", "huffman"}))
+      ->needs(wavelet_query_data)
+      ->capture_default_str();
+  wavelet_query
+      ->add_option("--load-mode", wavelet_query_options.load_mode,
+                   "Index loading: ram or mmap")
+      ->check(CLI::IsMember({"ram", "mmap"}))
+      ->needs(wavelet_query_index)
+      ->capture_default_str();
+  wavelet_query
+      ->add_option("--validation-mode", wavelet_query_options.validation_mode,
+                   "Deserialization validation: quick or full")
+      ->check(CLI::IsMember({"quick", "full"}))
+      ->needs(wavelet_query_index)
+      ->capture_default_str();
+
+  CLI::App* const wavelet_inspect = wavelet->add_subcommand(
+      "inspect", "Inspect a serialized wavelet-tree archive");
+  wavelet_inspect
+      ->add_option("archive", wavelet_inspect_options.index_path,
+                   "Serialized wavelet-tree archive path")
+      ->required();
+  AddInspectionFormatOption(*wavelet_inspect, wavelet_inspect_options.format);
+
+  CLI::App* const wavelet_compare = wavelet->add_subcommand(
+      "compare", "Compare wavelet-tree build types with a naive oracle");
+  AddDataOption(*wavelet_compare, wavelet_compare_options.data_path);
+  AddQueryOptions(*wavelet_compare, wavelet_compare_options.query_path,
+                  wavelet_compare_options.format);
+  wavelet_compare
+      ->add_option("--input-type", wavelet_compare_options.input_type,
+                   "Input decoding: utf8, bytes, or integers")
+      ->check(CLI::IsMember({"utf8", "bytes", "integers"}))
+      ->capture_default_str();
+  wavelet_compare
+      ->add_option("--alphabet-size", wavelet_compare_options.alphabet_size,
+                   "Alphabet size; 0 infers max(symbol)+1")
+      ->capture_default_str();
+  wavelet_compare
+      ->add_option("--build-type", wavelet_compare_options.build_types,
+                   "Build type to compare (repeatable)")
+      ->required()
+      ->expected(1, -1)
+      ->check(CLI::IsMember({"standard", "huffman"}));
+
+  CLI::App* const archive =
+      app.add_subcommand("archive", "Self-contained repository file archive");
+  archive->require_subcommand(1);
+
+  CLI::App* const archive_build =
+      archive->add_subcommand("build", "Build a native Pixie file archive");
+  archive_build
+      ->add_option("--root", archive_build_options.root_path,
+                   "Root directory for manifest-relative paths")
+      ->capture_default_str();
+  archive_build
+      ->add_option("--files", archive_build_options.files_path,
+                   "Path manifest, or - for stdin")
+      ->capture_default_str();
+  archive_build
+      ->add_option("--files-format", archive_build_options.files_format,
+                   "Path manifest format: lines or nul")
+      ->check(CLI::IsMember({"lines", "nul"}))
+      ->capture_default_str();
+  AddOutputOption(*archive_build, archive_build_options.output_path);
+  archive_build_options.build_type = "huffman";
+  archive_build
+      ->add_option("--build-type", archive_build_options.build_type,
+                   "Construction type: standard or huffman")
+      ->check(CLI::IsMember({"standard", "huffman"}))
+      ->capture_default_str();
+
+  CLI::App* const archive_query =
+      archive->add_subcommand("query", "Execute archive JSONL queries");
+  archive_query->footer(
+      "ARCHIVE QUERY SCHEMA (JSONL)\n"
+      "\n"
+      "- {\"op\":\"extract\",\"path\":P} returns the complete file or "
+      "symlink target.\n"
+      "- Optional \"ranges\":[[L,R],...] extracts zero-based half-open line "
+      "ranges from UTF-8 regular files.\n"
+      "- The ranges list must be non-empty; individual ranges may be empty. "
+      "LF terminators are retained.\n"
+      "- Results are always arrays. Encoding is declared as utf8 or base64.\n"
+      "- \"id\" is an optional string or integer copied to the output. "
+      "Unknown fields are rejected.\n"
+      "\n"
+      "Example:\n"
+      "\n"
+      "{\n"
+      "  \"id\": \"source\",\n"
+      "  \"op\": \"extract\",\n"
+      "  \"path\": \"src/main.cpp\",\n"
+      "  \"ranges\": [\n"
+      "    [0, 5],\n"
+      "    [10, 15]\n"
+      "  ]\n"
+      "}");
+  archive_query->get_formatter()->enable_footer_formatting(false);
+  archive_query
+      ->add_option("--queries", archive_query_options.query_path,
+                   "JSONL query path, or - for stdin")
+      ->capture_default_str();
+  AddArtifactLoadOptions(*archive_query, archive_query_options.index_path,
+                         archive_query_options.load_mode,
+                         archive_query_options.validation_mode)
+      ->required();
+
+  CLI::App* const archive_inspect =
+      archive->add_subcommand("inspect", "Inspect a native Pixie file archive");
+  archive_inspect
+      ->add_option("archive", archive_inspect_options.index_path,
+                   "Serialized file archive path")
+      ->required();
+  AddInspectionFormatOption(*archive_inspect, archive_inspect_options.format);
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& parse_error) {
@@ -1855,6 +3383,53 @@ int Run(int argc,
           rmq_compare_options.data_path, rmq_compare_options.query_path,
           rmq_compare_options.format, rmq_compare_options.implementations,
           standard_input, standard_output, standard_error);
+    }
+    if (*wavelet_build) {
+      return HandleWaveletBuild(
+          wavelet_build_options.data_path, wavelet_build_options.output_path,
+          wavelet_build_options.input_type, wavelet_build_options.alphabet_size,
+          wavelet_build_options.build_type, standard_input);
+    }
+    if (*wavelet_query) {
+      return HandleWaveletQuery(
+          wavelet_query_options.data_path, wavelet_query_options.query_path,
+          wavelet_query_options.index_path, wavelet_query_options.input_type,
+          wavelet_query_options.alphabet_size, wavelet_query_options.build_type,
+          wavelet_query_options.load_mode,
+          wavelet_query_options.validation_mode,
+          wavelet_query_options.output_type, wavelet_query_options.format,
+          standard_input, standard_output);
+    }
+    if (*wavelet_inspect) {
+      return HandleWaveletInspect(wavelet_inspect_options.index_path,
+                                  wavelet_inspect_options.format,
+                                  standard_input, standard_output);
+    }
+    if (*wavelet_compare) {
+      return HandleWaveletCompare(
+          wavelet_compare_options.data_path, wavelet_compare_options.query_path,
+          wavelet_compare_options.input_type,
+          wavelet_compare_options.alphabet_size, wavelet_compare_options.format,
+          wavelet_compare_options.build_types, standard_input, standard_output,
+          standard_error);
+    }
+    if (*archive_build) {
+      return HandleArchiveBuild(
+          archive_build_options.root_path, archive_build_options.files_path,
+          archive_build_options.files_format, archive_build_options.output_path,
+          archive_build_options.build_type, standard_input);
+    }
+    if (*archive_query) {
+      return HandleArchiveQuery(archive_query_options.index_path,
+                                archive_query_options.query_path,
+                                archive_query_options.load_mode,
+                                archive_query_options.validation_mode,
+                                standard_input, standard_output);
+    }
+    if (*archive_inspect) {
+      return HandleArchiveInspect(archive_inspect_options.index_path,
+                                  archive_inspect_options.format,
+                                  standard_input, standard_output);
     }
     standard_error << "no command selected\n";
     return kUsageError;

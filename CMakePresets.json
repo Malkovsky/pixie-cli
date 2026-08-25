@@ -40,6 +40,16 @@
                 "DISABLE_AVX512": "ON",
                 "ENABLE_ADDRESS_SANITIZER": "ON"
             }
+        },
+        {
+            "name": "benchmarks",
+            "displayName": "Archive benchmarks",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "PIXIE_CLI_TESTS": "OFF",
+                "PIXIE_CLI_BENCHMARKS": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -54,6 +64,11 @@
         {
             "name": "asan",
             "configurePreset": "asan"
+        },
+        {
+            "name": "benchmarks",
+            "configurePreset": "benchmarks",
+            "targets": ["pixie_archive_bench"]
         }
     ],
     "testPresets": [
@@ -78,6 +93,11 @@
             "name": "asan",
             "inherits": "base",
             "configurePreset": "asan"
+        },
+        {
+            "name": "benchmarks",
+            "inherits": "base",
+            "configurePreset": "benchmarks"
         }
     ]
 }

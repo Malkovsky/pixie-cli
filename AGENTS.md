@@ -28,21 +28,23 @@ disabled.
 
 ## Commands and compatibility
 
-- Rank/select and RMQ are the only v0.1 families.
+- Rank/select, RMQ, and wavelet-tree are the v0.1 families.
 - JSONL fields are a public machine interface. Reject unknown fields and update
   tests and README whenever the schema changes.
 - Query errors are fail-fast. Preserve exit-code meanings and stdout/stderr
   separation.
 - RMQ uses signed 64-bit input and zero-based half-open ranges.
-- Serialized artifacts exclude their source. Keep `--data` required when
-  loading, use `mmap`/`quick` defaults, and reject trailing artifacts.
+- Rank/select and RMQ artifacts exclude their source and keep `--data`
+  required when loading. Wavelet-tree artifacts are self-contained. Use
+  `mmap`/`quick` loading defaults and reject trailing artifacts.
 - `rmq inspect` takes a serialized archive as its positional argument, performs
   source-free structural validation, and accepts only output-format options.
 - Artifact output requires a named seekable file. Rank/select supports owning
   RAM or zero-copy mmap loading; only `cartesian-hybrid-btree` currently
   supports RMQ serialization, and its deserializer always owns its metadata.
-- Compare commands require explicit implementation names and use local naive
-  oracles rather than Pixie's test-only `include/references` tree.
+- Compare commands require explicit implementation or wavelet build-type names
+  and use local naive oracles rather than Pixie's test-only
+  `include/references` tree.
 
 ## Build and test
 
@@ -58,4 +60,5 @@ ctest --preset asan
 
 Run `clang-format` using the repository Chromium configuration before
 committing. Test loaders, query schemas, boundary semantics, all stable RMQ
-implementations, exit codes, and installed-command smoke behavior.
+implementations, both wavelet build types, exit codes, and installed-command
+smoke behavior.

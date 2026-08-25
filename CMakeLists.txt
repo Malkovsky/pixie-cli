@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(PIXIE_CLI_TESTS "Build pixie-cli tests" ON)
+option(PIXIE_CLI_BENCHMARKS "Build standalone archive benchmarks" OFF)
 option(ENABLE_ADDRESS_SANITIZER "Enable AddressSanitizer" OFF)
 
 include(FetchContent)
@@ -20,7 +21,7 @@ set(PIXIE_COVERAGE OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     pixie
     GIT_REPOSITORY https://github.com/Malkovsky/pixie.git
-    GIT_TAG 6683da755a027d16eab37b8bc1dc75746567b81d
+    GIT_TAG e260247a280bfc32cc82db06f5fc4f3bff075ed2
 )
 
 set(CLI11_BUILD_DOCS OFF CACHE BOOL "" FORCE)
@@ -60,7 +61,7 @@ target_compile_definitions(
     pixie_cli_core
     PUBLIC
         PIXIE_CLI_VERSION="${PROJECT_VERSION}"
-        PIXIE_CLI_PIXIE_REVISION="6683da755a027d16eab37b8bc1dc75746567b81d"
+        PIXIE_CLI_PIXIE_REVISION="e260247a280bfc32cc82db06f5fc4f3bff075ed2"
 )
 target_compile_options(pixie_cli_core PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -68,8 +69,31 @@ add_executable(pixie_cli src/main.cpp)
 set_target_properties(pixie_cli PROPERTIES OUTPUT_NAME pixie)
 target_link_libraries(pixie_cli PRIVATE pixie_cli_core)
 
+if(PIXIE_CLI_BENCHMARKS)
+    find_library(
+        PIXIE_CLI_ZSTD_LIBRARY
+        NAMES zstd libzstd.so.1 zstd.so.1
+        REQUIRED
+    )
+    add_executable(
+        pixie_archive_bench
+        src/benchmarks/archive_benchmark_main.cpp
+        src/benchmarks/zstd_random_access_archive.cpp
+    )
+    set_target_properties(
+        pixie_archive_bench PROPERTIES OUTPUT_NAME pixie-archive-bench)
+    target_link_libraries(
+        pixie_archive_bench PRIVATE ${PIXIE_CLI_ZSTD_LIBRARY})
+    target_compile_options(
+        pixie_archive_bench PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(ENABLE_ADDRESS_SANITIZER)
-    foreach(target pixie_cli_core pixie_cli)
+    set(pixie_cli_sanitized_targets pixie_cli_core pixie_cli)
+    if(PIXIE_CLI_BENCHMARKS)
+        list(APPEND pixie_cli_sanitized_targets pixie_archive_bench)
+    endif()
+    foreach(target IN LISTS pixie_cli_sanitized_targets)
         target_compile_options(
             ${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
         target_link_options(${target} PRIVATE -fsanitize=address)
@@ -79,9 +103,11 @@ endif()
 include(GNUInstallDirs)
 install(TARGETS pixie_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-if(PIXIE_CLI_TESTS)
+if(PIXIE_CLI_TESTS OR PIXIE_CLI_BENCHMARKS)
     enable_testing()
+endif()
 
+if(PIXIE_CLI_TESTS)
     set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(
@@ -104,4 +130,13 @@ if(PIXIE_CLI_TESTS)
 
     add_test(NAME pixie_cli_help COMMAND pixie_cli --help)
     add_test(NAME pixie_cli_version COMMAND pixie_cli --version)
+endif()
+
+if(PIXIE_CLI_BENCHMARKS)
+    add_test(
+        NAME pixie_archive_bench_smoke
+        COMMAND sh
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/benchmarks/archive_benchmark_smoke.sh
+                $<TARGET_FILE:pixie_archive_bench>
+    )
 endif()

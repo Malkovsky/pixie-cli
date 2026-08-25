@@ -153,6 +153,47 @@ class TemporaryFile {
   std::filesystem::path path_;
 };
 
+class TemporaryDirectory {
+ public:
+  TemporaryDirectory() {
+    static std::atomic<std::size_t> sequence = 0;
+    path_ = std::filesystem::temp_directory_path() /
+            ("pixie_cli_test_dir_" + std::to_string(::getpid()) + "_" +
+             std::to_string(sequence.fetch_add(1)));
+    if (!std::filesystem::create_directory(path_)) {
+      throw std::runtime_error("failed to create temporary test directory");
+    }
+  }
+
+  TemporaryDirectory(const TemporaryDirectory&) = delete;
+  TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+
+  ~TemporaryDirectory() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);
+  }
+
+  void Write(std::string_view relative_path, std::string_view contents) const {
+    const std::filesystem::path destination = path_ / relative_path;
+    std::filesystem::create_directories(destination.parent_path());
+    std::ofstream output(destination, std::ios::binary);
+    output.write(contents.data(),
+                 static_cast<std::streamsize>(contents.size()));
+    if (!output) {
+      throw std::runtime_error("failed to create temporary test input");
+    }
+  }
+
+  void Symlink(std::string_view target, std::string_view relative_path) const {
+    std::filesystem::create_symlink(target, path_ / relative_path);
+  }
+
+  std::string path() const { return path_.string(); }
+
+ private:
+  std::filesystem::path path_;
+};
+
 struct Invocation {
   int exit_code;
   std::string output;
@@ -203,12 +244,30 @@ TEST(ApplicationTest, HelpAndVersionAreSuccessful) {
   EXPECT_EQ(help.exit_code, 0);
   EXPECT_NE(help.output.find("rank-select"), std::string::npos);
   EXPECT_NE(help.output.find("rmq"), std::string::npos);
+  EXPECT_NE(help.output.find("wavelet-tree, wt"), std::string::npos);
+  EXPECT_NE(help.output.find("archive"), std::string::npos);
   EXPECT_TRUE(help.error.empty());
 
   const Invocation version = Invoke({"--version"});
   EXPECT_EQ(version.exit_code, 0);
   EXPECT_NE(version.output.find("pixie 0.1.0"), std::string::npos);
-  EXPECT_NE(version.output.find("6683da755a027d16eab37b8bc1dc75746567b81d"),
+  EXPECT_NE(version.output.find("e260247a280bfc32cc82db06f5fc4f3bff075ed2"),
+            std::string::npos);
+}
+
+TEST(ApplicationTest, ArchiveQueryHelpDocumentsJsonLinesSchema) {
+  const Invocation help = Invoke({"archive", "query", "--help"});
+
+  EXPECT_EQ(help.exit_code, 0);
+  EXPECT_TRUE(help.error.empty());
+  EXPECT_NE(help.output.find("ARCHIVE QUERY SCHEMA (JSONL)"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("complete file or symlink target"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("zero-based half-open line ranges"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("Results are always arrays"), std::string::npos);
+  EXPECT_NE(help.output.find("Encoding is declared as utf8 or base64"),
             std::string::npos);
 }
 
@@ -236,6 +295,41 @@ TEST(ApplicationTest, RmqQueryHelpDocumentsJsonLinesSchema) {
                              "  \"ranges\": [\n"
                              "    [0, 8],\n"
                              "    [8, 16]\n"
+                             "  ]\n"
+                             "}"),
+            std::string::npos);
+}
+
+TEST(ApplicationTest, WaveletQueryHelpDocumentsJsonLinesSchema) {
+  const Invocation help = Invoke({"wt", "query", "--help"});
+
+  EXPECT_EQ(help.exit_code, 0);
+  EXPECT_TRUE(help.error.empty());
+  EXPECT_NE(help.output.find("WAVELET-TREE QUERY SCHEMA (JSONL)"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("counts S in [0, E)"), std::string::npos);
+  EXPECT_NE(help.output.find("one-based occurrence rank"), std::string::npos);
+  EXPECT_NE(help.output.find("ranges list must be non-empty"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("an individual range may be empty"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("preserving range order"), std::string::npos);
+  EXPECT_NE(help.output.find("makes ranges address records between"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("a trailing separator does not create an extra "
+                             "record"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("exactly one Unicode code point"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("--output-type controls segment results"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("\n\nExample:\n\n{\n"
+                             "  \"id\": \"prefix-a\",\n"
+                             "  \"op\": \"segment\",\n"
+                             "  \"separator\": \"\\n\",\n"
+                             "  \"ranges\": [\n"
+                             "    [0, 3],\n"
+                             "    [3, 6]\n"
                              "  ]\n"
                              "}"),
             std::string::npos);
@@ -607,7 +701,7 @@ TEST(RmqTest, InspectsSerializedArchiveWithoutSourceData) {
   EXPECT_NE(invocation.output.find("\n  \""), std::string::npos);
   EXPECT_EQ(result["family"], "rmq");
   EXPECT_EQ(result["implementation"], "cartesian-hybrid-btree");
-  EXPECT_EQ(result["format_version"], 1);
+  EXPECT_EQ(result["format_version"], 4);
   EXPECT_EQ(result["value_type"], "int64");
   EXPECT_EQ(result["size"], 5);
   EXPECT_EQ(result["source_bytes"], 40);
@@ -733,6 +827,612 @@ TEST(RmqTest, RejectsInvalidBatchSchemaAndLegacyOperation) {
   EXPECT_EQ(legacy_bounds.exit_code, 3);
   EXPECT_NE(legacy_bounds.error.find("unknown field 'left'"),
             std::string::npos);
+}
+
+TEST(WaveletTreeTest, ExecutesEveryOperationForUtf8AndBothBuildTypes) {
+  const TemporaryFile text(
+      "a\xc3\xa9"
+      " a");
+  const std::string queries = R"({"id":"r","op":"rank","symbol":"a","end":4})"
+                              "\n"
+                              R"({"op":"rank","symbol":"\u00e9","end":4})"
+                              "\n"
+                              R"({"op":"select","symbol":"a","rank":2})"
+                              "\n"
+                              R"({"op":"segment","ranges":[[1,3],[2,2],[0,1]]})"
+                              "\n";
+
+  for (const std::string build_type : {"standard", "huffman"}) {
+    const Invocation invocation = Invoke(
+        {"wt", "query", "--data", text.path(), "--build-type", build_type},
+        queries);
+    ASSERT_EQ(invocation.exit_code, 0)
+        << build_type << ": " << invocation.error;
+    std::istringstream output(invocation.output);
+    std::string line;
+    ASSERT_TRUE(std::getline(output, line));
+    const Json rank = Json::parse(line);
+    EXPECT_EQ(rank["id"], "r");
+    EXPECT_EQ(rank["result"], 2);
+    ASSERT_TRUE(std::getline(output, line));
+    EXPECT_EQ(Json::parse(line)["result"], 1);
+    ASSERT_TRUE(std::getline(output, line));
+    EXPECT_EQ(Json::parse(line)["result"], 3);
+    ASSERT_TRUE(std::getline(output, line));
+    EXPECT_EQ(Json::parse(line)["result"],
+              Json::array({Json::array({233, 32}), Json::array({}),
+                           Json::array({97})}));
+    EXPECT_FALSE(std::getline(output, line));
+  }
+
+  const Invocation utf8_segment =
+      Invoke({"wt", "query", "--data", text.path(), "--output-type", "utf8"},
+             R"({"op":"segment","ranges":[[1,3],[0,1]]})"
+             "\n");
+  ASSERT_EQ(utf8_segment.exit_code, 0) << utf8_segment.error;
+  EXPECT_EQ(SingleJsonLine(utf8_segment.output)["result"],
+            Json::array({"é ", "a"}));
+}
+
+TEST(WaveletTreeTest, SegmentsSeparatorDelimitedRecords) {
+  const TemporaryFile text("zero\none\n\ntwo");
+  const std::string query =
+      R"({"op":"segment","separator":"\n","ranges":[[0,2],[2,3],[3,4],[4,4]]})"
+      "\n";
+
+  for (const std::string build_type : {"standard", "huffman"}) {
+    const Invocation invocation =
+        Invoke({"wt", "query", "--data", text.path(), "--build-type",
+                build_type, "--output-type", "utf8"},
+               query);
+    ASSERT_EQ(invocation.exit_code, 0)
+        << build_type << ": " << invocation.error;
+    EXPECT_EQ(SingleJsonLine(invocation.output)["result"],
+              Json::array({"zero\none\n", "\n", "two", ""}));
+  }
+}
+
+TEST(WaveletTreeTest, SupportsBytesIntegersAndAutomaticAlphabet) {
+  const TemporaryFile bytes(std::string("\0\xff\n", 3));
+  const Invocation byte_query = Invoke({"wavelet-tree", "query", "--data",
+                                        bytes.path(), "--input-type", "bytes"},
+                                       R"({"op":"segment","ranges":[[0,3]]})"
+                                       "\n");
+  ASSERT_EQ(byte_query.exit_code, 0) << byte_query.error;
+  EXPECT_EQ(SingleJsonLine(byte_query.output)["result"],
+            Json::array({Json::array({0, 255, 10})}));
+
+  const TemporaryFile integers("0 7\n3 7");
+  const Invocation integer_query =
+      Invoke({"wt", "query", "--data", integers.path(), "--input-type",
+              "integers", "--alphabet-size", "8"},
+             R"({"op":"rank","symbol":7,"end":4})"
+             "\n");
+  ASSERT_EQ(integer_query.exit_code, 0) << integer_query.error;
+  EXPECT_EQ(SingleJsonLine(integer_query.output)["result"], 2);
+
+  const TemporaryFile zeroes("0 0 0");
+  for (const std::string build_type : {"standard", "huffman"}) {
+    const Invocation zero_segment =
+        Invoke({"wt", "query", "--data", zeroes.path(), "--input-type",
+                "integers", "--build-type", build_type},
+               R"({"op":"segment","ranges":[[0,3]]})"
+               "\n");
+    ASSERT_EQ(zero_segment.exit_code, 0)
+        << build_type << ": " << zero_segment.error;
+    EXPECT_EQ(SingleJsonLine(zero_segment.output)["result"],
+              Json::array({Json::array({0, 0, 0})}));
+
+    const Invocation zero_records =
+        Invoke({"wt", "query", "--data", zeroes.path(), "--input-type",
+                "integers", "--build-type", build_type},
+               R"({"op":"segment","separator":0,"ranges":[[0,2],[2,3]]})"
+               "\n");
+    ASSERT_EQ(zero_records.exit_code, 0)
+        << build_type << ": " << zero_records.error;
+    EXPECT_EQ(SingleJsonLine(zero_records.output)["result"],
+              Json::array({Json::array({0, 0}), Json::array({0})}));
+  }
+
+  const TemporaryFile empty("");
+  const Invocation empty_segment =
+      Invoke({"wt", "query", "--data", empty.path()},
+             R"({"op":"segment","ranges":[[0,0]]})"
+             "\n");
+  ASSERT_EQ(empty_segment.exit_code, 0) << empty_segment.error;
+  EXPECT_EQ(SingleJsonLine(empty_segment.output)["result"],
+            Json::array({Json::array({})}));
+
+  const Invocation empty_records =
+      Invoke({"wt", "query", "--data", empty.path()},
+             R"({"op":"segment","separator":"\n","ranges":[[0,0]]})"
+             "\n");
+  ASSERT_EQ(empty_records.exit_code, 0) << empty_records.error;
+  EXPECT_EQ(SingleJsonLine(empty_records.output)["result"],
+            Json::array({Json::array({})}));
+}
+
+TEST(WaveletTreeTest, BuildsLoadsAndInspectsSelfContainedArtifacts) {
+  const TemporaryFile values("2 1 2 0");
+  const TemporaryFile artifact("");
+  const std::string queries =
+      R"({"op":"rank","symbol":2,"end":4})"
+      "\n"
+      R"({"op":"segment","ranges":[[1,4]]})"
+      "\n"
+      R"({"op":"segment","separator":2,"ranges":[[0,2]]})"
+      "\n";
+
+  for (const std::string build_type : {"standard", "huffman"}) {
+    const Invocation build = Invoke({"wt", "build", "--data", values.path(),
+                                     "--input-type", "integers", "--build-type",
+                                     build_type, "--output", artifact.path()});
+    ASSERT_EQ(build.exit_code, 0) << build_type << ": " << build.error;
+    EXPECT_TRUE(build.output.empty());
+    EXPECT_TRUE(build.error.empty());
+
+    for (const std::string load_mode : {"ram", "mmap"}) {
+      for (const std::string validation_mode : {"quick", "full"}) {
+        const Invocation query = Invoke(
+            {"wavelet-tree", "query", "--index", artifact.path(), "--load-mode",
+             load_mode, "--validation-mode", validation_mode},
+            queries);
+        ASSERT_EQ(query.exit_code, 0) << build_type << '/' << load_mode << '/'
+                                      << validation_mode << ": " << query.error;
+        std::istringstream output(query.output);
+        std::string line;
+        ASSERT_TRUE(std::getline(output, line));
+        EXPECT_EQ(Json::parse(line)["result"], 2);
+        ASSERT_TRUE(std::getline(output, line));
+        EXPECT_EQ(Json::parse(line)["result"],
+                  Json::array({Json::array({1, 2, 0})}));
+        ASSERT_TRUE(std::getline(output, line));
+        EXPECT_EQ(Json::parse(line)["result"],
+                  Json::array({Json::array({2, 1, 2})}));
+        EXPECT_FALSE(std::getline(output, line));
+      }
+    }
+  }
+
+  const Invocation inspect = Invoke({"wt", "inspect", artifact.path()});
+  ASSERT_EQ(inspect.exit_code, 0) << inspect.error;
+  const Json inspection = Json::parse(inspect.output);
+  EXPECT_NE(inspect.output.find("\n  \""), std::string::npos);
+  EXPECT_EQ(inspection["family"], "wavelet-tree");
+  EXPECT_EQ(inspection["implementation"], "wavelet-tree-index");
+  EXPECT_EQ(inspection["size"], 4);
+  EXPECT_EQ(inspection["archive_bytes"],
+            ReadBinaryFile(artifact.path()).size());
+  EXPECT_EQ(inspection["structurally_valid"], true);
+
+  const Invocation inspect_text =
+      Invoke({"wavelet-tree", "inspect", artifact.path(), "--format", "text"});
+  ASSERT_EQ(inspect_text.exit_code, 0) << inspect_text.error;
+  EXPECT_NE(inspect_text.output.find("family=wavelet-tree\n"),
+            std::string::npos);
+  EXPECT_NE(inspect_text.output.find("structurally_valid=true\n"),
+            std::string::npos);
+
+  const TemporaryFile text("banana");
+  ASSERT_EQ(Invoke({"wt", "build", "--data", text.path(), "--output",
+                    artifact.path()})
+                .exit_code,
+            0);
+  const Invocation utf8_segment = Invoke(
+      {"wt", "query", "--index", artifact.path(), "--output-type", "utf8"},
+      R"({"op":"segment","ranges":[[1,4]]})"
+      "\n");
+  ASSERT_EQ(utf8_segment.exit_code, 0) << utf8_segment.error;
+  EXPECT_EQ(SingleJsonLine(utf8_segment.output)["result"],
+            Json::array({"ana"}));
+}
+
+TEST(WaveletTreeTest, BuildsSingleSymbolArtifactsFromReplayableStdin) {
+  const TemporaryFile artifact("");
+  const std::string query = R"({"op":"segment","ranges":[[0,3]]})"
+                            "\n";
+
+  for (const std::string build_type : {"standard", "huffman"}) {
+    const Invocation build =
+        Invoke({"wt", "build", "--data", "-", "--input-type", "integers",
+                "--build-type", build_type, "--output", artifact.path()},
+               "0 0 0");
+    ASSERT_EQ(build.exit_code, 0) << build_type << ": " << build.error;
+
+    const Invocation result =
+        Invoke({"wt", "query", "--index", artifact.path()}, query);
+    ASSERT_EQ(result.exit_code, 0) << build_type << ": " << result.error;
+    EXPECT_EQ(SingleJsonLine(result.output)["result"],
+              Json::array({Json::array({0, 0, 0})}));
+  }
+}
+
+TEST(WaveletTreeTest, SupportsBufferedArtifactsAndRejectsInvalidArchives) {
+  const TemporaryFile values("1 0 1");
+  const TemporaryFile artifact("");
+  ASSERT_EQ(Invoke({"wt", "build", "--data", values.path(), "--input-type",
+                    "integers", "--output", artifact.path()})
+                .exit_code,
+            0);
+  const TemporaryFile queries(R"({"op":"select","symbol":1,"rank":2})"
+                              "\n");
+  const Invocation buffered =
+      Invoke({"wt", "query", "--index", "-", "--load-mode", "ram", "--queries",
+              queries.path()},
+             ReadBinaryFile(artifact.path()));
+  ASSERT_EQ(buffered.exit_code, 0) << buffered.error;
+  EXPECT_EQ(SingleJsonLine(buffered.output)["result"], 2);
+
+  const Invocation mapped =
+      Invoke({"wt", "query", "--index", "-", "--load-mode", "mmap", "--queries",
+              queries.path()});
+  EXPECT_EQ(mapped.exit_code, 3);
+  EXPECT_NE(mapped.error.find("requires a named --index file"),
+            std::string::npos);
+
+  const TemporaryFile trailing(ReadBinaryFile(artifact.path()) + "x");
+  const Invocation trailing_inspect =
+      Invoke({"wt", "inspect", trailing.path()});
+  EXPECT_EQ(trailing_inspect.exit_code, 3);
+  EXPECT_NE(trailing_inspect.error.find("trailing bytes"), std::string::npos);
+
+  const TemporaryFile invalid("not a wavelet tree");
+  const Invocation invalid_inspect =
+      Invoke({"wavelet-tree", "inspect", invalid.path()});
+  EXPECT_EQ(invalid_inspect.exit_code, 3);
+  EXPECT_NE(invalid_inspect.error.find("invalid index artifact"),
+            std::string::npos);
+}
+
+TEST(WaveletTreeTest, CompareChecksBothBuildTypes) {
+  const TemporaryFile values("3 1 3 2 1");
+  const std::string queries =
+      R"({"op":"rank","symbol":1,"end":5})"
+      "\n"
+      R"({"op":"select","symbol":3,"rank":2})"
+      "\n"
+      R"({"op":"segment","separator":1,"ranges":[[0,1],[1,2]]})"
+      "\n";
+  const Invocation invocation = Invoke(
+      {"wt", "compare", "--data", values.path(), "--input-type", "integers",
+       "--build-type", "standard", "--build-type", "huffman"},
+      queries);
+
+  ASSERT_EQ(invocation.exit_code, 0) << invocation.error;
+  const Json result = SingleJsonLine(invocation.output);
+  EXPECT_EQ(result["status"], "match");
+  EXPECT_EQ(result["queries"], 4);
+  EXPECT_EQ(result["build_types"], Json::array({"standard", "huffman"}));
+}
+
+TEST(WaveletTreeTest, RejectsInvalidInputQueriesAndOptionCombinations) {
+  const TemporaryFile invalid_utf8(std::string("\xc0\xaf", 2));
+  const Invocation utf8 = Invoke({"wt", "query", "--data", invalid_utf8.path()},
+                                 R"({"op":"segment","ranges":[[0,0]]})"
+                                 "\n");
+  EXPECT_EQ(utf8.exit_code, 3);
+  EXPECT_NE(utf8.error.find("byte offset 0"), std::string::npos);
+
+  const TemporaryFile truncated_utf8(std::string(65535, 'a') + "\xc3");
+  const Invocation truncated =
+      Invoke({"wt", "query", "--data", truncated_utf8.path()},
+             R"({"op":"rank","symbol":97,"end":0})"
+             "\n");
+  EXPECT_EQ(truncated.exit_code, 3);
+  EXPECT_NE(truncated.error.find("byte offset 65535: truncated"),
+            std::string::npos);
+
+  const TemporaryFile too_large("0 8");
+  const Invocation alphabet =
+      Invoke({"wt", "query", "--data", too_large.path(), "--input-type",
+              "integers", "--alphabet-size", "8"},
+             R"({"op":"rank","symbol":0,"end":0})"
+             "\n");
+  EXPECT_EQ(alphabet.exit_code, 3);
+  EXPECT_NE(alphabet.error.find("symbol 8 at position 1"), std::string::npos);
+
+  const TemporaryFile max_symbol("18446744073709551615");
+  const Invocation inference = Invoke(
+      {"wt", "query", "--data", max_symbol.path(), "--input-type", "integers"},
+      R"({"op":"rank","symbol":0,"end":0})"
+      "\n");
+  EXPECT_EQ(inference.exit_code, 3);
+  EXPECT_NE(inference.error.find("cannot infer alphabet size"),
+            std::string::npos);
+
+  const TemporaryFile values("1 2 1");
+  const Invocation invalid_select = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"select","symbol":2,"rank":2})"
+      "\n");
+  EXPECT_EQ(invalid_select.exit_code, 3);
+  EXPECT_NE(invalid_select.error.find("occurrence count 1"), std::string::npos);
+
+  const Invocation zero_select = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"select","symbol":1,"rank":0})"
+      "\n");
+  EXPECT_EQ(zero_select.exit_code, 3);
+  EXPECT_NE(zero_select.error.find("one-based"), std::string::npos);
+
+  const Invocation unknown_field = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"rank","symbol":1,"end":3,"typo":0})"
+      "\n");
+  EXPECT_EQ(unknown_field.exit_code, 3);
+  EXPECT_NE(unknown_field.error.find("unknown field 'typo'"),
+            std::string::npos);
+
+  for (const std::string invalid_symbol : {R"("")", R"("ab")"}) {
+    const Invocation symbol = Invoke(
+        {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+        "{\"op\":\"rank\",\"symbol\":" + invalid_symbol + ",\"end\":3}\n");
+    EXPECT_EQ(symbol.exit_code, 3);
+    EXPECT_NE(symbol.error.find("exactly one Unicode code point"),
+              std::string::npos);
+  }
+
+  const TemporaryFile surrogate("55296");
+  const Invocation invalid_utf8_output =
+      Invoke({"wt", "query", "--data", surrogate.path(), "--input-type",
+              "integers", "--output-type", "utf8"},
+             R"({"op":"segment","ranges":[[0,1]]})"
+             "\n");
+  EXPECT_EQ(invalid_utf8_output.exit_code, 3);
+  EXPECT_NE(invalid_utf8_output.error.find("not a Unicode scalar value"),
+            std::string::npos);
+
+  const Invocation invalid_segment = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"segment","ranges":[[3,2]]})"
+      "\n");
+  EXPECT_EQ(invalid_segment.exit_code, 3);
+  EXPECT_NE(invalid_segment.error.find("segment range [3, 2)"),
+            std::string::npos);
+
+  const Invocation invalid_record_range = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"segment","separator":1,"ranges":[[0,3]]})"
+      "\n");
+  EXPECT_EQ(invalid_record_range.exit_code, 3);
+  EXPECT_NE(invalid_record_range.error.find("record count 2"),
+            std::string::npos);
+
+  const Invocation invalid_separator = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"segment","separator":"ab","ranges":[[0,1]]})"
+      "\n");
+  EXPECT_EQ(invalid_separator.exit_code, 3);
+  EXPECT_NE(invalid_separator.error.find("field 'separator'"),
+            std::string::npos);
+
+  const Invocation separator_on_rank = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"rank","symbol":1,"end":3,"separator":1})"
+      "\n");
+  EXPECT_EQ(separator_on_rank.exit_code, 3);
+  EXPECT_NE(separator_on_rank.error.find("unknown field 'separator'"),
+            std::string::npos);
+
+  const Invocation empty_ranges = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"segment","ranges":[]})"
+      "\n");
+  EXPECT_EQ(empty_ranges.exit_code, 3);
+  EXPECT_NE(empty_ranges.error.find("field 'ranges' must not be empty"),
+            std::string::npos);
+
+  const Invocation malformed_range = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"segment","ranges":[[0,1,2]]})"
+      "\n");
+  EXPECT_EQ(malformed_range.exit_code, 3);
+  EXPECT_NE(malformed_range.error.find("field 'ranges[0]' must be a "
+                                       "two-element array"),
+            std::string::npos);
+
+  const Invocation legacy_bounds = Invoke(
+      {"wt", "query", "--data", values.path(), "--input-type", "integers"},
+      R"({"op":"segment","left":0,"right":1})"
+      "\n");
+  EXPECT_EQ(legacy_bounds.exit_code, 3);
+  EXPECT_NE(legacy_bounds.error.find("unknown field 'left'"),
+            std::string::npos);
+
+  const Invocation no_source = Invoke({"wt", "query"}, "{}\n");
+  EXPECT_EQ(no_source.exit_code, 2);
+
+  const TemporaryFile artifact("");
+  ASSERT_EQ(Invoke({"wt", "build", "--data", values.path(), "--input-type",
+                    "integers", "--output", artifact.path()})
+                .exit_code,
+            0);
+  const Invocation construction_with_index = Invoke(
+      {"wt", "query", "--index", artifact.path(), "--input-type", "bytes"},
+      R"({"op":"rank","symbol":1,"end":3})"
+      "\n");
+  EXPECT_EQ(construction_with_index.exit_code, 2);
+
+  const Invocation duplicate = Invoke(
+      {"wt", "compare", "--data", values.path(), "--input-type", "integers",
+       "--build-type", "standard", "--build-type", "standard"},
+      R"({"op":"rank","symbol":1,"end":3})"
+      "\n");
+  EXPECT_EQ(duplicate.exit_code, 3);
+  EXPECT_NE(duplicate.error.find("more than once"), std::string::npos);
+}
+
+TEST(FileArchiveTest, BuildsQueriesAndInspectsRepositoryArchive) {
+  const TemporaryDirectory root;
+  root.Write("src/main.cpp", "zero\none\n\ntwo");
+  root.Write("assets/data.bin", std::string("\0\xff\n", 3));
+  root.Symlink("src/main.cpp", "current");
+  const TemporaryFile manifest("src/main.cpp\nassets/data.bin\ncurrent\n");
+  const TemporaryFile artifact("");
+
+  const Invocation build =
+      Invoke({"archive", "build", "--root", root.path(), "--files",
+              manifest.path(), "--output", artifact.path()});
+  ASSERT_EQ(build.exit_code, 0) << build.error;
+  EXPECT_TRUE(build.output.empty());
+
+  const std::string queries =
+      R"({"id":"full","op":"extract","path":"src/main.cpp"})"
+      "\n"
+      R"({"op":"extract","path":"src/main.cpp","ranges":[[1,3],[1,1],[4,4]]})"
+      "\n"
+      R"({"op":"extract","path":"assets/data.bin"})"
+      "\n"
+      R"({"op":"extract","path":"current"})"
+      "\n";
+  for (const std::string load_mode : {"ram", "mmap"}) {
+    for (const std::string validation_mode : {"quick", "full"}) {
+      const Invocation query =
+          Invoke({"archive", "query", "--index", artifact.path(), "--load-mode",
+                  load_mode, "--validation-mode", validation_mode},
+                 queries);
+      ASSERT_EQ(query.exit_code, 0)
+          << load_mode << '/' << validation_mode << ": " << query.error;
+      std::istringstream output(query.output);
+      std::string line;
+      ASSERT_TRUE(std::getline(output, line));
+      const Json full = Json::parse(line);
+      EXPECT_EQ(full["id"], "full");
+      EXPECT_EQ(full["encoding"], "utf8");
+      EXPECT_EQ(full["type"], "regular");
+      EXPECT_EQ(full["result"], Json::array({"zero\none\n\ntwo"}));
+      ASSERT_TRUE(std::getline(output, line));
+      EXPECT_EQ(Json::parse(line)["result"], Json::array({"one\n\n", "", ""}));
+      ASSERT_TRUE(std::getline(output, line));
+      const Json binary = Json::parse(line);
+      EXPECT_EQ(binary["encoding"], "base64");
+      EXPECT_EQ(binary["result"], Json::array({"AP8K"}));
+      ASSERT_TRUE(std::getline(output, line));
+      const Json symlink = Json::parse(line);
+      EXPECT_EQ(symlink["type"], "symlink");
+      EXPECT_EQ(symlink["result"], Json::array({"src/main.cpp"}));
+      EXPECT_FALSE(std::getline(output, line));
+    }
+  }
+
+  const Invocation inspect = Invoke({"archive", "inspect", artifact.path()});
+  ASSERT_EQ(inspect.exit_code, 0) << inspect.error;
+  const Json inspection = Json::parse(inspect.output);
+  EXPECT_NE(inspect.output.find("\n  \""), std::string::npos);
+  EXPECT_EQ(inspection["family"], "archive");
+  EXPECT_EQ(inspection["format_version"], 5);
+  EXPECT_EQ(inspection["build_type"], "huffman");
+  EXPECT_EQ(inspection["files"], 3);
+  EXPECT_EQ(inspection["regular_files"], 2);
+  EXPECT_EQ(inspection["text_files"], 1);
+  EXPECT_EQ(inspection["binary_files"], 1);
+  EXPECT_EQ(inspection["symlinks"], 1);
+  EXPECT_EQ(inspection["logical_bytes"], 28);
+  EXPECT_EQ(inspection["structurally_valid"], true);
+  EXPECT_EQ(inspection["archive_bytes"],
+            ReadBinaryFile(artifact.path()).size());
+}
+
+TEST(FileArchiveTest, SupportsNulManifestAndBufferedArchive) {
+  const TemporaryDirectory root;
+  root.Write("one", "first\n");
+  root.Write("two", "second\n");
+  const TemporaryFile manifest(std::string("two\0one\0", 8));
+  const TemporaryFile artifact("");
+  ASSERT_EQ(Invoke({"archive", "build", "--root", root.path(), "--files",
+                    manifest.path(), "--files-format", "nul", "--build-type",
+                    "standard", "--output", artifact.path()})
+                .exit_code,
+            0);
+  const TemporaryFile queries(
+      R"({"op":"extract","path":"one","ranges":[[0,1]]})"
+      "\n");
+  const Invocation query =
+      Invoke({"archive", "query", "--index", "-", "--load-mode", "ram",
+              "--queries", queries.path()},
+             ReadBinaryFile(artifact.path()));
+  ASSERT_EQ(query.exit_code, 0) << query.error;
+  EXPECT_EQ(SingleJsonLine(query.output)["result"], Json::array({"first\n"}));
+
+  const Invocation mmap_stdin =
+      Invoke({"archive", "query", "--index", "-", "--load-mode", "mmap",
+              "--queries", queries.path()});
+  EXPECT_EQ(mmap_stdin.exit_code, 3);
+  EXPECT_NE(mmap_stdin.error.find("requires a named --index file"),
+            std::string::npos);
+}
+
+TEST(FileArchiveTest, RejectsInvalidManifestsEntriesAndQueries) {
+  const TemporaryDirectory root;
+  root.Write("text", "a\nb\n");
+  root.Write("binary", std::string("\0", 1));
+  root.Write("real/nested", "contents");
+  root.Symlink("text", "link");
+  root.Symlink("real", "alias");
+  const TemporaryFile artifact("");
+  ASSERT_EQ(Invoke({"archive", "build", "--root", root.path(), "--output",
+                    artifact.path()},
+                   "text\nbinary\nlink\n")
+                .exit_code,
+            0);
+
+  const Invocation missing =
+      Invoke({"archive", "query", "--index", artifact.path()},
+             R"({"op":"extract","path":"missing"})"
+             "\n");
+  EXPECT_EQ(missing.exit_code, 3);
+  EXPECT_NE(missing.error.find("archive path 'missing' was not found"),
+            std::string::npos);
+
+  const Invocation out_of_range =
+      Invoke({"archive", "query", "--index", artifact.path()},
+             R"({"op":"extract","path":"text","ranges":[[1,3]]})"
+             "\n");
+  EXPECT_EQ(out_of_range.exit_code, 3);
+  EXPECT_NE(out_of_range.error.find("range [1, 3) must satisfy 0 <= left <= "
+                                    "right <= line count 2 for 'text'"),
+            std::string::npos);
+
+  const Invocation binary_range =
+      Invoke({"archive", "query", "--index", artifact.path()},
+             R"({"op":"extract","path":"binary","ranges":[[0,0]]})"
+             "\n");
+  EXPECT_EQ(binary_range.exit_code, 3);
+  EXPECT_NE(binary_range.error.find("'binary' is binary"), std::string::npos);
+
+  const Invocation symlink_range =
+      Invoke({"archive", "query", "--index", artifact.path()},
+             R"({"op":"extract","path":"link","ranges":[[0,0]]})"
+             "\n");
+  EXPECT_EQ(symlink_range.exit_code, 3);
+  EXPECT_NE(symlink_range.error.find("'link' is a symlink"), std::string::npos);
+
+  const Invocation traversal = Invoke(
+      {"archive", "build", "--root", root.path(), "--output", artifact.path()},
+      "../outside\n");
+  EXPECT_EQ(traversal.exit_code, 3);
+  EXPECT_NE(traversal.error.find("must not contain '..'"), std::string::npos);
+
+  const Invocation duplicate = Invoke(
+      {"archive", "build", "--root", root.path(), "--output", artifact.path()},
+      "text\n./text\n");
+  EXPECT_EQ(duplicate.exit_code, 3);
+  EXPECT_NE(duplicate.error.find("specified more than once"),
+            std::string::npos);
+
+  const Invocation symlinked_parent = Invoke(
+      {"archive", "build", "--root", root.path(), "--output", artifact.path()},
+      "alias/nested\n");
+  EXPECT_EQ(symlinked_parent.exit_code, 3);
+  EXPECT_NE(symlinked_parent.error.find("symlinked parent component"),
+            std::string::npos);
+
+  const Invocation missing_nul =
+      Invoke({"archive", "build", "--root", root.path(), "--files-format",
+              "nul", "--output", artifact.path()},
+             "text");
+  EXPECT_EQ(missing_nul.exit_code, 3);
+  EXPECT_NE(missing_nul.error.find("must end with NUL"), std::string::npos);
 }
 
 TEST(ApplicationTest, RejectsTwoStandardInputConsumers) {

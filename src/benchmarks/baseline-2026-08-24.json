@@ -1,0 +1,38 @@
+{
+  "scenario": "linux-kernel",
+  "benchmark_target": "pixie_archive_bench",
+  "measured_at": "2026-08-24",
+  "linux_commit": "66498c75b4f8017f62d720d9b59675bdf3abce91",
+  "entries": 95862,
+  "logical_bytes": 1638619542,
+  "pixie_revision": "520aa411d163eb996875b2c41fc863155aa5189b",
+  "pixie": {
+    "build_type": "huffman",
+    "archive_bytes": 1164519472,
+    "ratio_percent": 71.0671,
+    "build_elapsed_seconds": 44.27,
+    "build_maximum_rss_kib": 1340352,
+    "quick_mmap_extraction_seconds": 0.03,
+    "full_validation_seconds": 22.29
+  },
+  "zstd_random_access": {
+    "format": "zstd-independent-frames-reference-v1",
+    "zstd_version": "1.5.5",
+    "compression_level": 3,
+    "block_size": 131072,
+    "blocks": 12502,
+    "compressed_frame_bytes": 283867094,
+    "index_bytes": 9530612,
+    "archive_bytes": 293397778,
+    "ratio_percent": 17.9052,
+    "build_elapsed_seconds": 9.05,
+    "build_maximum_rss_kib": 36428,
+    "standalone_warm_extraction_seconds_approximate": 0.08,
+    "standalone_warm_extraction_maximum_rss_kib_approximate": 26008
+  },
+  "notes": [
+    "Single-run historical snapshot recovered from the original benchmark session.",
+    "Extraction timings are not directly comparable: the prototype zstd reader eagerly parsed its index, while Pixie used mmap.",
+    "Generated checkouts and archives are intentionally not retained."
+  ]
+}

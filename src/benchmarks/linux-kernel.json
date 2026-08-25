@@ -1,0 +1,11 @@
+{
+  "name": "linux-kernel",
+  "target": "pixie_archive_bench",
+  "repository": "https://github.com/torvalds/linux.git",
+  "commit": "66498c75b4f8017f62d720d9b59675bdf3abce91",
+  "manifest_command": ["git", "ls-files", "-z"],
+  "expected_entries": 95862,
+  "expected_logical_bytes": 1638619542,
+  "zstd_level": 3,
+  "zstd_block_size": 131072
+}
