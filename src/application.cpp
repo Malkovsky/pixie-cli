@@ -2094,7 +2094,7 @@ int HandleRankQuery(const std::string& data_path,
         pixie::BinaryReader reader(bytes);
         if (load_mode == ArtifactLoadMode::kRam) {
           const auto support = pixie::RankSelectSupport<>::deserialize(
-              bits.words, reader, validation);
+              reader, bits.words, validation);
           RequireCompleteArtifact(reader);
           RequireRankSourceSize(bits, support);
           return QueryRankIndex(query_path, format_name, support,
@@ -2102,7 +2102,7 @@ int HandleRankQuery(const std::string& data_path,
         }
         const auto support =
             pixie::RankSelectSupport<pixie::ReadOnlyStorageView>::deserialize(
-                bits.words, reader, validation);
+                reader, bits.words, validation);
         RequireCompleteArtifact(reader);
         RequireRankSourceSize(bits, support);
         return QueryRankIndex(query_path, format_name, support, standard_input,
@@ -2251,7 +2251,7 @@ int HandleRmqQuery(const std::string& data_path,
       [&](std::span<const std::byte> bytes) {
         pixie::BinaryReader reader(bytes);
         SerializableRmq implementation =
-            SerializableRmq::deserialize(values, reader, validation);
+            SerializableRmq::deserialize(reader, values, validation);
         RequireCompleteArtifact(reader);
         const RmqIndexModel<SerializableRmq> index(std::move(implementation));
         return QueryRmqIndex(query_path, format_name, values, index,
@@ -2276,7 +2276,7 @@ int HandleRmqInspect(const std::string& archive_path,
                                                    header.value_count);
         pixie::BinaryReader reader(bytes);
         const SerializableRmq index = SerializableRmq::deserialize(
-            values, reader, pixie::DeserializationValidation::kQuick);
+            reader, values, pixie::DeserializationValidation::kQuick);
         RequireCompleteArtifact(reader);
 
         const JsonObject inspection{

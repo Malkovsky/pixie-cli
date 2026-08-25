@@ -251,7 +251,7 @@ TEST(ApplicationTest, HelpAndVersionAreSuccessful) {
   const Invocation version = Invoke({"--version"});
   EXPECT_EQ(version.exit_code, 0);
   EXPECT_NE(version.output.find("pixie 0.1.0"), std::string::npos);
-  EXPECT_NE(version.output.find("e260247a280bfc32cc82db06f5fc4f3bff075ed2"),
+  EXPECT_NE(version.output.find("2a43cde62a19d7ee06c4d31e6441d63b511d0217"),
             std::string::npos);
 }
 

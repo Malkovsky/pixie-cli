@@ -21,7 +21,7 @@ set(PIXIE_COVERAGE OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     pixie
     GIT_REPOSITORY https://github.com/Malkovsky/pixie.git
-    GIT_TAG e260247a280bfc32cc82db06f5fc4f3bff075ed2
+    GIT_TAG 2a43cde62a19d7ee06c4d31e6441d63b511d0217
 )
 
 set(CLI11_BUILD_DOCS OFF CACHE BOOL "" FORCE)
@@ -61,7 +61,7 @@ target_compile_definitions(
     pixie_cli_core
     PUBLIC
         PIXIE_CLI_VERSION="${PROJECT_VERSION}"
-        PIXIE_CLI_PIXIE_REVISION="e260247a280bfc32cc82db06f5fc4f3bff075ed2"
+        PIXIE_CLI_PIXIE_REVISION="2a43cde62a19d7ee06c4d31e6441d63b511d0217"
 )
 target_compile_options(pixie_cli_core PRIVATE -Wall -Wextra -Wpedantic)
 
