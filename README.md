@@ -3,17 +3,28 @@
 `pixie-cli` builds, queries, and saves succinct indexes and file archives with
 [Pixie](https://github.com/Malkovsky/pixie).
 
-From this repository, build the `pixie` executable and count the ones in a
-bitvector. You need a C++20 compiler, CMake 3.23+ for the presets, Git, and
-network access to fetch dependencies. The examples use a POSIX shell.
+## Install on Linux x86-64
+
+Run the installer to get the CLI build for your CPU:
 
 ```sh
-cmake --preset release
-cmake --build --preset release -j 2
+curl -fsSL https://raw.githubusercontent.com/Malkovsky/pixie-cli/v1.2.0/scripts/install.sh | sh -s -- --version v1.2.0
+```
 
+The script verifies the SHA-256 checksum and installs `pixie` in
+`/usr/local/bin` if writable, or in `~/.local/bin`. If your shell cannot
+find `pixie` after a user install, run `export PATH="$HOME/.local/bin:$PATH"`.
+Use `PIXIE_CLI_INSTALL_DIR` to choose a directory or `--profile sse2` to
+install the baseline build.
+
+## Try a query
+
+Count the ones in a six-bit vector:
+
+```sh
 printf '101001\n' > bits.txt
 printf '%s\n' '{"op":"rank1","end":6}' |
-  build/release/pixie rank-select query --data bits.txt
+  pixie rank-select query --data bits.txt
 ```
 
 The query prints:
@@ -26,36 +37,32 @@ The CLI supports rank/select, six static RMQ implementations, wavelet trees,
 ordered succinct trees, and self-contained file archives. Queries use JSON Lines (one JSON object per
 line).
 
-## Build and test
-
-CMake fetches the Pixie core tag matching the CLI version.
-Set `PIXIE_SOURCE_DIR` to an absolute core checkout path when configuring a development build.
-Linux x86-64 builds default to SSE2. To build a specific release profile, pass
-`-DPIXIE_CPU_PROFILE=sse2`, `avx2`, `x86-64-v3`, or `avx512-full` at configure time. An empty profile honors custom compiler flags.
-
-Install the Linux x86-64 release with:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Malkovsky/pixie-cli/v1.2.0/scripts/install.sh | sh -s -- --version v1.2.0
-```
-
-The installer checks the machine, verifies the download's SHA-256 checksum, and
-installs one executable in a writable `/usr/local/bin` or in `~/.local/bin`.
-Use `--version TAG` to pin a CLI release, `--profile sse2` to install for a
-portable image, or `PIXIE_CLI_INSTALL_DIR` to choose the destination.
-Help displays a warning when a higher profile is available. A binary that
+Help displays a warning when a higher CPU profile is available. A binary that
 requires an unsupported profile prints the compatible profile and exits with
 status 4 before running commands.
 
 Tree diagrams, help, and CPU-profile messages use color on interactive terminals. Set
 `NO_COLOR=1` to disable it. Redirected output and JSONL results use plain text.
 
-```sh
-ctest --preset release
+## Advanced: build from source
 
-cmake --install build/release --prefix build/install
-build/install/bin/pixie --version
+From a checkout of this repository, use a C++20 compiler, CMake 3.23 or
+later, and Git. CMake fetches dependencies, including the Pixie core tag
+matching the CLI version.
+
+```sh
+cmake --preset release
+cmake --build --preset release -j 2
+ctest --preset release
+cmake --install build/release --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+pixie --version
 ```
+
+Set `PIXIE_SOURCE_DIR` to an absolute core checkout path for a development build.
+Linux x86-64 builds default to SSE2. To select a release profile, pass
+`-DPIXIE_CPU_PROFILE=sse2`, `avx2`, `x86-64-v3`, or `avx512-full` at configure time.
+An empty profile honors custom compiler flags.
 
 The optional archive comparison tool also requires the zstd library. It is a
 separate build target and is not installed with the CLI:
@@ -79,18 +86,18 @@ printf '101001\n' > bits.txt
 printf '7 2 2 -1 5\n' > values.txt
 printf 'banana' > text.txt
 
-build/release/pixie rank-select build \
+pixie rank-select build \
   --data bits.txt --output bits.px
 
-build/release/pixie rmq build \
+pixie rmq build \
   --data values.txt --output values.px
 
-build/release/pixie wt build \
+pixie wt build \
   --data text.txt --output text.px \
   --input-type utf8 --build-type huffman
 
 printf '%s\n' README.md src/main.cpp |
-  build/release/pixie archive build \
+  pixie archive build \
     --root . --output repository.px
 ```
 
@@ -99,7 +106,7 @@ Supply the same `--data` again when loading them:
 
 ```sh
 printf '%s\n' '{"ranges":[[0,5]]}' |
-  build/release/pixie rmq query \
+  pixie rmq query \
     --data values.txt --index values.px \
     --load-mode mmap --validation-mode full
 ```
@@ -108,7 +115,7 @@ Wavelet-tree artifacts are self-contained and need no source data:
 
 ```sh
 printf '%s\n' '{"op":"segment","ranges":[[1,4]]}' |
-  build/release/pixie wt query --index text.px
+  pixie wt query --index text.px
 ```
 
 `--load-mode mmap` is the default and requires a named `--index` file. For
@@ -127,9 +134,9 @@ embedded node bitvectors and topology without an external source.
 RMQ archives can be inspected without their source values:
 
 ```sh
-build/release/pixie rmq inspect values.px
-build/release/pixie rmq inspect values.px --format text
-build/release/pixie wt inspect text.px
+pixie rmq inspect values.px
+pixie rmq inspect values.px --format text
+pixie wt inspect text.px
 ```
 
 RMQ inspection validates the archive structure without reading source values.
@@ -168,7 +175,7 @@ the source directory so later builds do not include their own archive:
 
 ```sh
 git ls-files -z --cached --others --exclude-standard |
-  build/release/pixie archive build \
+  pixie archive build \
     --root . --files-format nul --output ../repository.px
 ```
 
@@ -182,9 +189,9 @@ encoding named in each result.
 printf '%s\n' \
   '{"op":"extract","path":"README.md"}' \
   '{"op":"extract","path":"src/application.cpp","ranges":[[0,20],[100,110]]}' |
-  build/release/pixie archive query --index ../repository.px
+  pixie archive query --index ../repository.px
 
-build/release/pixie archive inspect ../repository.px
+pixie archive inspect ../repository.px
 ```
 
 Archive loading uses the same `--load-mode mmap|ram` and
@@ -217,7 +224,7 @@ printf '%s\n' \
   '{"id":"a-count","op":"rank","symbol":"a","end":6}' \
   '{"op":"select","symbol":"a","rank":2}' \
   '{"op":"segment","ranges":[[1,4],[0,2]]}' |
-  build/release/pixie wt query --data text.txt
+  pixie wt query --data text.txt
 ```
 
 The `symbol` field accepts either an unsigned integer or a UTF-8 string
@@ -246,11 +253,11 @@ this extracts two ranges of source lines:
 
 ```sh
 printf 'first\nsecond\nthird\n' > lines.txt
-build/release/pixie wt build --data lines.txt --output lines.px
+pixie wt build --data lines.txt --output lines.px
 
 printf '%s\n' \
   '{"op":"segment","separator":"\n","ranges":[[0,2],[2,3]]}' |
-  build/release/pixie wt query \
+  pixie wt query \
     --index lines.px --output-type utf8
 ```
 
@@ -258,7 +265,7 @@ Use `--output-type utf8` to return reconstructed segments as JSON strings:
 
 ```sh
 printf '%s\n' '{"op":"segment","ranges":[[1,4],[0,2]]}' |
-  build/release/pixie wt query --index text.px --output-type utf8
+  pixie wt query --index text.px --output-type utf8
 ```
 
 ```json
@@ -279,7 +286,7 @@ printf '101001\n' > bits.txt
 printf '%s\n' \
   '{"id":"r","op":"rank1","end":6}' \
   '{"id":"s","op":"select0","rank":3}' |
-  build/release/pixie rank-select query --data bits.txt
+  pixie rank-select query --data bits.txt
 ```
 
 The output is one JSON object per query:
@@ -314,7 +321,7 @@ printf '7 2 2 -1 5\n' > values.txt
 printf '%s\n' \
   '{"id":"positions","ranges":[[1,3],[0,5]]}' \
   '{"op":"min","ranges":[[0,5],[1,3]]}' |
-  build/release/pixie rmq query --data values.txt \
+  pixie rmq query --data values.txt \
     --implementation hybrid-btree
 ```
 
@@ -350,9 +357,9 @@ logical and auxiliary sizes. RMQ and wavelet inspection read serialized
 archives directly:
 
 ```sh
-build/release/pixie rank-select inspect --data bits.txt
-build/release/pixie rmq inspect values.px
-build/release/pixie wt inspect text.px
+pixie rank-select inspect --data bits.txt
+pixie rmq inspect values.px
+pixie wt inspect text.px
 ```
 
 `compare` checks every requested implementation against a straightforward
@@ -360,7 +367,7 @@ local oracle. Implementations are always explicit:
 
 ```sh
 printf '%s\n' '{"ranges":[[0,5]]}' |
-  build/release/pixie rmq compare --data values.txt \
+  pixie rmq compare --data values.txt \
     --implementation hybrid-btree \
     --implementation cartesian-rmm
 ```
@@ -374,7 +381,7 @@ Wavelet comparison selects one or more construction strategies explicitly:
 
 ```sh
 printf '%s\n' '{"op":"rank","symbol":"a","end":6}' |
-  build/release/pixie wt compare --data text.txt \
+  pixie wt compare --data text.txt \
     --build-type standard --build-type huffman
 ```
 
