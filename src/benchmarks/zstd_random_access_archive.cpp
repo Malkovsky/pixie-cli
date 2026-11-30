@@ -199,7 +199,7 @@ class ZstdArchiveBuilder::Implementation {
     ValidateRelativePath(relative_path);
     const std::filesystem::path path =
         root / std::filesystem::path(relative_path);
-    struct stat information {};
+    struct stat information{};
     if (::lstat(path.c_str(), &information) != 0) {
       Fail("lstat failed for '" + std::string(relative_path) +
            "': " + std::strerror(errno));

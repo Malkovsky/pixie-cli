@@ -1,9 +1,10 @@
 #include "cpu_profile.h"
-#include "terminal_color.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include "terminal_color.h"
 
 namespace pixie_cli {
 const char* BestCpuProfile() {
@@ -31,10 +32,11 @@ void RequireCpuProfile(int, char**, char** environment) {
     return;
   }
   const bool color = UseTerminalColor(STDERR_FILENO, environment);
-  std::fprintf(stderr,
-               "%serror: this pixie build requires %s. Install the %s build for "
-               "this machine.%s\n",
-               color ? kYellow : "", PIXIE_CLI_PROFILE, best, color ? kReset : "");
+  std::fprintf(
+      stderr,
+      "%serror: this pixie build requires %s. Install the %s build for "
+      "this machine.%s\n",
+      color ? kYellow : "", PIXIE_CLI_PROFILE, best, color ? kReset : "");
   std::_Exit(4);
 }
 }  // namespace pixie_cli

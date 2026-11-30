@@ -50,6 +50,10 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(pixie CLI11 simdjson)
 
+# Core v1.2.0 generates its BP and DFUDS lookup tables at compile time.
+target_compile_options(pixie INTERFACE
+    "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-fconstexpr-steps=8388608>")
+
 set(default_profile "")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     set(default_profile sse2)

@@ -180,7 +180,7 @@ ProcessResult RunProcess(const std::vector<std::string>& arguments,
   }
 
   int status = 0;
-  struct rusage usage {};
+  struct rusage usage{};
   while (::wait4(child, &status, 0, &usage) == -1) {
     if (errno != EINTR) {
       Fail("wait4 failed: " + std::string(std::strerror(errno)));
@@ -232,7 +232,7 @@ CorpusStatistics InspectManifest(const fs::path& root,
     if (relative.empty()) {
       continue;
     }
-    struct stat information {};
+    struct stat information{};
     const fs::path path = root / relative;
     if (::lstat(path.c_str(), &information) != 0) {
       Fail("lstat failed for '" + relative + "': " + std::strerror(errno));

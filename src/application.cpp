@@ -1,7 +1,7 @@
 #include <pixie/artifact.h>
 
-#include "tree_commands.h"
 #include "terminal_color.h"
+#include "tree_commands.h"
 #ifdef PIXIE_CLI_PROFILE
 #include "cpu_profile.h"
 #endif
@@ -67,7 +67,8 @@ constexpr std::string_view kWaveletImplementationName = "wavelet-tree-index";
 
 // Style the rendered fields after CLI11 has aligned and wrapped the text.
 class TerminalHelpFormatter final : public CLI::Formatter {
-  static void Highlight(std::string& text, const std::string& field,
+  static void Highlight(std::string& text,
+                        const std::string& field,
                         const char* style) {
     const auto pos = text.find(field);
     if (!field.empty() && pos != std::string::npos) {
@@ -76,14 +77,16 @@ class TerminalHelpFormatter final : public CLI::Formatter {
     }
   }
 
-  std::string make_group(std::string group, bool positional,
+  std::string make_group(std::string group,
+                         bool positional,
                          std::vector<const CLI::Option*> opts) const override {
     auto text = Formatter::make_group(group, positional, std::move(opts));
     Highlight(text, group + ":", "\033[1m");
     return text;
   }
 
-  std::string make_option(const CLI::Option* opt, bool positional) const override {
+  std::string make_option(const CLI::Option* opt,
+                          bool positional) const override {
     auto text = Formatter::make_option(opt, positional);
     if (!positional) {
       for (const auto& name : opt->get_snames()) {
@@ -96,7 +99,8 @@ class TerminalHelpFormatter final : public CLI::Formatter {
     return text;
   }
 
-  std::string make_subcommands(const CLI::App* app, CLI::AppFormatMode mode) const override {
+  std::string make_subcommands(const CLI::App* app,
+                               CLI::AppFormatMode mode) const override {
     auto text = Formatter::make_subcommands(app, mode);
     Highlight(text, "SUBCOMMANDS:", "\033[1m");
     return text;
@@ -3427,7 +3431,8 @@ int Run(int argc,
     if ((dynamic_cast<const CLI::CallForHelp*>(&parse_error) ||
          dynamic_cast<const CLI::CallForAllHelp*>(&parse_error)) &&
         std::string_view(PIXIE_CLI_PROFILE) != BestCpuProfile()) {
-      standard_output << "\n" << (color ? kYellow : "")
+      standard_output << "\n"
+                      << (color ? kYellow : "")
                       << "warning: this pixie build uses " PIXIE_CLI_PROFILE
                       << ". This machine also supports " << BestCpuProfile()
                       << "." << (color ? kReset : "") << "\n";
