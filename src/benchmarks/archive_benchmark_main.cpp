@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "archive_read_benchmark.h"
 #include "zstd_random_access_archive.h"
 
 namespace {
@@ -53,6 +54,9 @@ void Usage(std::ostream& output) {
       << "  pixie-archive-bench zstd inspect ARCHIVE\n"
       << "  pixie-archive-bench zstd extract-bytes ARCHIVE PATH LEFT RIGHT\n"
       << "  pixie-archive-bench zstd extract-lines ARCHIVE PATH LEFT RIGHT\n"
+      << "  pixie-archive-bench read-lines --root DIR --pixie ARCHIVE "
+         "--zstd ARCHIVE [--queries 1000] [--lines 10] "
+         "[--repetitions 5] [--seed 42]\n"
       << "  pixie-archive-bench run linux-kernel --root DIR --pixie-bin FILE "
          "--output-dir DIR [--allow-corpus-mismatch]\n";
 }
@@ -519,12 +523,15 @@ int main(int argc, char** argv) {
     if (command == "run") {
       return HandleRun(argc, argv);
     }
+    if (command == "read-lines") {
+      return pixie_cli::benchmarks::RunArchiveReadBenchmark(argc, argv);
+    }
     if (command == "--help" || command == "-h") {
       Usage(std::cout);
       return 0;
     }
     if (command == "--version") {
-      std::cout << "pixie-archive-bench 0.1.0\n";
+      std::cout << "pixie-archive-bench " PIXIE_CLI_VERSION "\n";
       return 0;
     }
     Fail("unknown command '" + std::string(command) + "'");

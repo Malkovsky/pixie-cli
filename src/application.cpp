@@ -1,3 +1,10 @@
+#include <pixie/artifact.h>
+
+#include "tree_commands.h"
+#include "terminal_color.h"
+#ifdef PIXIE_CLI_PROFILE
+#include "cpu_profile.h"
+#endif
 #include <pixie/file_archive/implementations.h>
 #include <pixie/io/file_output_sink.h>
 #include <pixie/io/mapped_file.h>
@@ -57,6 +64,56 @@ constexpr int kInputError = 3;
 constexpr int kRuntimeError = 4;
 constexpr std::string_view kRankImplementationName = "rank-select-support";
 constexpr std::string_view kWaveletImplementationName = "wavelet-tree-index";
+
+// Style the rendered fields after CLI11 has aligned and wrapped the text.
+class TerminalHelpFormatter final : public CLI::Formatter {
+  static void Highlight(std::string& text, const std::string& field,
+                        const char* style) {
+    const auto pos = text.find(field);
+    if (!field.empty() && pos != std::string::npos) {
+      text.insert(pos + field.size(), kReset);
+      text.insert(pos, style);
+    }
+  }
+
+  std::string make_group(std::string group, bool positional,
+                         std::vector<const CLI::Option*> opts) const override {
+    auto text = Formatter::make_group(group, positional, std::move(opts));
+    Highlight(text, group + ":", "\033[1m");
+    return text;
+  }
+
+  std::string make_option(const CLI::Option* opt, bool positional) const override {
+    auto text = Formatter::make_option(opt, positional);
+    if (!positional) {
+      for (const auto& name : opt->get_snames()) {
+        Highlight(text, "-" + name, "\033[36m");
+      }
+      for (const auto& name : opt->get_lnames()) {
+        Highlight(text, "--" + name, "\033[36m");
+      }
+    }
+    return text;
+  }
+
+  std::string make_subcommands(const CLI::App* app, CLI::AppFormatMode mode) const override {
+    auto text = Formatter::make_subcommands(app, mode);
+    Highlight(text, "SUBCOMMANDS:", "\033[1m");
+    return text;
+  }
+
+  std::string make_subcommand(const CLI::App* sub) const override {
+    auto text = Formatter::make_subcommand(sub);
+    Highlight(text, sub->get_display_name(true), "\033[36m");
+    return text;
+  }
+
+  std::string make_usage(const CLI::App* app, std::string name) const override {
+    auto text = Formatter::make_usage(app, name);
+    Highlight(text, name, "\033[36m");
+    return text;
+  }
+};
 
 class InvalidInput : public std::runtime_error {
  public:
@@ -1831,22 +1888,31 @@ struct RmqArchiveHeader {
 
 RmqArchiveHeader ReadRmqArchiveHeader(std::span<const std::byte> bytes) {
   pixie::BinaryReader reader(bytes);
-  for (const std::uint8_t expected : kSerializableRmqMagic) {
-    const std::size_t offset = reader.byte_offset();
-    if (reader.read_u8() != expected) {
-      throw pixie::SerializationError("Serialized artifact has the wrong magic",
-                                      offset);
+  uint32_t format_version;
+  if (pixie::BinaryReader(bytes).read_u64() ==
+      static_cast<uint64_t>(pixie::ArtifactKind::kCartesianRmq)) {
+    format_version = pixie::inspect_artifact(reader).version;
+    if (format_version != 1) {
+      throw std::invalid_argument("unsupported RMQ version");
+    }
+    reader.skip(16);
+  } else {
+    for (const std::uint8_t expected : kSerializableRmqMagic) {
+      const std::size_t offset = reader.byte_offset();
+      if (reader.read_u8() != expected) {
+        throw pixie::SerializationError(
+            "Serialized artifact has the wrong magic", offset);
+      }
+    }
+
+    format_version = reader.read_u32();
+    if (format_version != kSerializableRmqVersion || reader.read_u8() != 1 ||
+        reader.read_u8() != sizeof(std::uint64_t) ||
+        reader.read_u8() != sizeof(std::int64_t) ||
+        reader.read_u8() != sizeof(std::size_t)) {
+      throw std::invalid_argument("Incompatible serialized RMQ artifact");
     }
   }
-
-  const std::uint32_t format_version = reader.read_u32();
-  if (format_version != kSerializableRmqVersion || reader.read_u8() != 1 ||
-      reader.read_u8() != sizeof(std::uint64_t) ||
-      reader.read_u8() != sizeof(std::int64_t) ||
-      reader.read_u8() != sizeof(std::size_t)) {
-    throw std::invalid_argument("Incompatible serialized RMQ artifact");
-  }
-
   const std::uint64_t encoded_artifact_bytes = reader.read_u64();
   if (encoded_artifact_bytes > std::numeric_limits<std::size_t>::max()) {
     throw std::length_error("Serialized artifact size does not fit in size_t");
@@ -2261,13 +2327,14 @@ int HandleRmqQuery(const std::string& data_path,
 
 int HandleRmqInspect(const std::string& archive_path,
                      const std::string& format_name,
+                     const std::string& load_mode,
                      std::istream& standard_input,
                      std::ostream& output) {
   if (archive_path == "-") {
     throw InvalidInput("RMQ inspection requires a named archive file");
   }
   return WithArtifactBytes(
-      archive_path, ArtifactLoadMode::kMmap, standard_input,
+      archive_path, ParseArtifactLoadMode(load_mode), standard_input,
       [&](std::span<const std::byte> bytes) {
         const RmqArchiveHeader header = ReadRmqArchiveHeader(bytes);
         std::unique_ptr<std::int64_t[]> placeholder_values =
@@ -2448,13 +2515,14 @@ int HandleWaveletQuery(const std::string& data_path,
 
 int HandleWaveletInspect(const std::string& archive_path,
                          const std::string& format_name,
+                         const std::string& load_mode,
                          std::istream& standard_input,
                          std::ostream& output) {
   if (archive_path == "-") {
     throw InvalidInput("wavelet-tree inspection requires a named archive file");
   }
   return WithArtifactBytes(
-      archive_path, ArtifactLoadMode::kMmap, standard_input,
+      archive_path, ParseArtifactLoadMode(load_mode), standard_input,
       [&](std::span<const std::byte> bytes) {
         pixie::BinaryReader reader(bytes);
         const pixie::WaveletTreeView<std::uint64_t> index =
@@ -2851,13 +2919,14 @@ int HandleArchiveQuery(const std::string& index_path,
 
 int HandleArchiveInspect(const std::string& archive_path,
                          const std::string& format_name,
+                         const std::string& load_mode,
                          std::istream& standard_input,
                          std::ostream& output) {
   if (archive_path == "-") {
     throw InvalidInput("archive inspection requires a named archive file");
   }
   return WithArtifactBytes(
-      archive_path, ArtifactLoadMode::kMmap, standard_input,
+      archive_path, ParseArtifactLoadMode(load_mode), standard_input,
       [&](std::span<const std::byte> bytes) {
         pixie::BinaryReader reader(bytes);
         const pixie::FileArchiveView archive =
@@ -2885,7 +2954,8 @@ int HandleArchiveInspect(const std::string& archive_path,
             {"family", "archive"},
             {"file_table_bytes", archive.file_table_bytes()},
             {"files", archive.size()},
-            {"format_version", archive.format_version()},
+            {"format_version",
+             pixie::BinaryReader(bytes.subspan(8)).read_u32()},
             {"logical_bytes", archive.logical_size_bytes()},
             {"metadata_bytes", metadata_bytes},
             {"path_bytes", archive.path_storage_bytes()},
@@ -2990,9 +3060,15 @@ int Run(int argc,
         std::ostream& standard_error) {
   CLI::App app{"Build, query, inspect, and compare Pixie's succinct indexes",
                "pixie"};
+  const bool color = &standard_output == &std::cout &&
+                     UseTerminalColor(STDOUT_FILENO, environ);
+  if (color) {
+    app.formatter(std::make_shared<TerminalHelpFormatter>());
+  }
   app.set_version_flag("--version", VersionString());
   app.require_subcommand(1);
 
+  TreeCommands trees(app);
   CommandOptions rank_build_options;
   CommandOptions rank_query_options;
   CommandOptions rank_inspect_options;
@@ -3109,6 +3185,11 @@ int Run(int argc,
       ->add_option("archive", rmq_inspect_options.index_path,
                    "Serialized RMQ archive path")
       ->required();
+  rmq_inspect
+      ->add_option("--load-mode", rmq_inspect_options.load_mode,
+                   "Binary input loading")
+      ->check(CLI::IsMember({"ram", "mmap"}))
+      ->capture_default_str();
   AddInspectionFormatOption(*rmq_inspect, rmq_inspect_options.format);
 
   CLI::App* const rmq_compare = rmq->add_subcommand(
@@ -3234,6 +3315,11 @@ int Run(int argc,
       ->add_option("archive", wavelet_inspect_options.index_path,
                    "Serialized wavelet-tree archive path")
       ->required();
+  wavelet_inspect
+      ->add_option("--load-mode", wavelet_inspect_options.load_mode,
+                   "Binary input loading")
+      ->check(CLI::IsMember({"ram", "mmap"}))
+      ->capture_default_str();
   AddInspectionFormatOption(*wavelet_inspect, wavelet_inspect_options.format);
 
   CLI::App* const wavelet_compare = wavelet->add_subcommand(
@@ -3326,16 +3412,43 @@ int Run(int argc,
       ->add_option("archive", archive_inspect_options.index_path,
                    "Serialized file archive path")
       ->required();
+  archive_inspect
+      ->add_option("--load-mode", archive_inspect_options.load_mode,
+                   "Binary input loading")
+      ->check(CLI::IsMember({"ram", "mmap"}))
+      ->capture_default_str();
   AddInspectionFormatOption(*archive_inspect, archive_inspect_options.format);
 
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& parse_error) {
     app.exit(parse_error, standard_output, standard_error);
+#ifdef PIXIE_CLI_PROFILE
+    if ((dynamic_cast<const CLI::CallForHelp*>(&parse_error) ||
+         dynamic_cast<const CLI::CallForAllHelp*>(&parse_error)) &&
+        std::string_view(PIXIE_CLI_PROFILE) != BestCpuProfile()) {
+      standard_output << "\n" << (color ? kYellow : "")
+                      << "warning: this pixie build uses " PIXIE_CLI_PROFILE
+                      << ". This machine also supports " << BestCpuProfile()
+                      << "." << (color ? kReset : "") << "\n";
+    }
+#endif
     return parse_error.get_exit_code() == 0 ? kSuccess : kUsageError;
   }
 
   try {
+    if (*trees.group) {
+      try {
+        trees.run(standard_input, standard_output, color);
+      } catch (const std::invalid_argument& e) {
+        throw InvalidInput(e.what());
+      } catch (const std::out_of_range& e) {
+        throw InvalidInput(e.what());
+      } catch (const simdjson::simdjson_error& e) {
+        throw InvalidInput(e.what());
+      }
+      return kSuccess;
+    }
     if (*rank_build) {
       return HandleRankBuild(rank_build_options.data_path,
                              rank_build_options.output_path,
@@ -3374,9 +3487,9 @@ int Run(int argc,
           standard_input, standard_output);
     }
     if (*rmq_inspect) {
-      return HandleRmqInspect(rmq_inspect_options.index_path,
-                              rmq_inspect_options.format, standard_input,
-                              standard_output);
+      return HandleRmqInspect(
+          rmq_inspect_options.index_path, rmq_inspect_options.format,
+          rmq_inspect_options.load_mode, standard_input, standard_output);
     }
     if (*rmq_compare) {
       return HandleRmqCompare(
@@ -3401,9 +3514,9 @@ int Run(int argc,
           standard_input, standard_output);
     }
     if (*wavelet_inspect) {
-      return HandleWaveletInspect(wavelet_inspect_options.index_path,
-                                  wavelet_inspect_options.format,
-                                  standard_input, standard_output);
+      return HandleWaveletInspect(
+          wavelet_inspect_options.index_path, wavelet_inspect_options.format,
+          wavelet_inspect_options.load_mode, standard_input, standard_output);
     }
     if (*wavelet_compare) {
       return HandleWaveletCompare(
@@ -3427,9 +3540,9 @@ int Run(int argc,
                                 standard_input, standard_output);
     }
     if (*archive_inspect) {
-      return HandleArchiveInspect(archive_inspect_options.index_path,
-                                  archive_inspect_options.format,
-                                  standard_input, standard_output);
+      return HandleArchiveInspect(
+          archive_inspect_options.index_path, archive_inspect_options.format,
+          archive_inspect_options.load_mode, standard_input, standard_output);
     }
     standard_error << "no command selected\n";
     return kUsageError;

@@ -29,7 +29,7 @@ jobs:
         run: cmake --preset release
 
       - name: Build
-        run: cmake --build --preset release --parallel
+        run: cmake --build --preset release --parallel 4
 
       - name: Test
         run: ctest --preset release
@@ -48,7 +48,7 @@ jobs:
         run: cmake --preset asan
 
       - name: Build
-        run: cmake --build --preset asan --parallel
+        run: cmake --build --preset asan --parallel 4
 
       - name: Test
         run: ctest --preset asan

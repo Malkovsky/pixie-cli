@@ -1,0 +1,89 @@
+name: CLI release binaries
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+
+jobs:
+  binaries:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        profile: [sse2, avx2, x86-64-v3, avx512-full]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user g++-13
+      - name: Configure
+        run: cmake -S . -B build/dist -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_BUILD_TYPE=Release -DPIXIE_CLI_TESTS=OFF -DPIXIE_CPU_PROFILE=${{ matrix.profile }}
+      - run: cmake --build build/dist --parallel 4
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build/dist/CMakeCache.txt)"
+      - name: Check compatibility on a baseline CPU
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          test "$(qemu-x86_64 -cpu Nehalem build/dist/pixie_cpu_probe)" = sse2
+          test "$(qemu-x86_64 -cpu Haswell,-bmi2 build/dist/pixie_cpu_probe)" = avx2
+          if [ "$PROFILE" = avx2 ]; then qemu-x86_64 -cpu Haswell,-bmi2 build/dist/pixie --version; fi
+          if [ "$PROFILE" = sse2 ]; then
+            qemu-x86_64 -cpu Nehalem build/dist/pixie --help
+            qemu-x86_64 -cpu Haswell build/dist/pixie --help >warning
+            grep -F 'supports x86-64-v3' warning
+          else
+            rc=0
+            qemu-x86_64 -cpu Nehalem build/dist/pixie --help 2>warning || rc=$?
+            test "$rc" = 4
+            grep -F "requires $PROFILE. Install the sse2 build" warning
+          fi
+      - name: Prepare files
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          mkdir dist
+          cp build/dist/pixie "dist/pixie-linux-x86_64-$PROFILE"
+          if [ "$PROFILE" = sse2 ]; then cp build/dist/pixie_cpu_probe dist/pixie-cpu-linux-x86_64; fi
+          cd dist
+          for file in pixie-*; do sha256sum "$file" > "$file.sha256"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pixie-${{ matrix.profile }}
+          path: dist/
+
+  installer:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pixie-*
+          merge-multiple: true
+          path: fixtures/latest/download
+      - name: Test automatic selection and explicit profile
+        run: |
+          export PIXIE_CLI_RELEASE_URL="file://$PWD/fixtures"
+          export PIXIE_CLI_INSTALL_DIR="$RUNNER_TEMP/install"
+          sh scripts/install.sh
+          "$PIXIE_CLI_INSTALL_DIR/pixie" --version
+          sh scripts/install.sh --profile sse2
+          cmp "$PIXIE_CLI_INSTALL_DIR/pixie" fixtures/latest/download/pixie-linux-x86_64-sse2
+          echo invalid > fixtures/latest/download/pixie-linux-x86_64-sse2.sha256
+          if sh scripts/install.sh --profile sse2; then exit 1; fi
+          "$PIXIE_CLI_INSTALL_DIR/pixie" --version
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: installer
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pixie-*
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

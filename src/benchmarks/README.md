@@ -63,6 +63,25 @@ This is a comparison format, not a proposed public archive format. Its reader
 currently loads the complete file/path/block index into RAM and has no frame
 cache.
 
+## Line-extraction workload
+
+After building matching Zstd and Pixie Huffman archives, measure a deterministic
+warm workload of random fixed-width text line ranges:
+
+```sh
+build/benchmarks/pixie-archive-bench read-lines \
+  --root /path/to/repository \
+  --pixie repository.pixar \
+  --zstd repository.zra \
+  --queries 1000 --lines 10 --repetitions 5 --seed 42
+```
+
+The tool mounts each archive once, validates that all three backends return the
+same bytes, then reports elapsed and per-query times. The raw baseline reads
+the complete source file for every query and scans its bytes to select the
+requested LF-delimited range. It has no self-contained archive: report its
+source payload separately from the two archive artifacts.
+
 ## Pinned Linux benchmark
 
 The scenario uses Linux commit
@@ -96,3 +115,35 @@ The recovered historical snapshot is in
 [`baseline-2026-08-24.json`](baseline-2026-08-24.json).
 It is intentionally identified as a single-run snapshot; future comparisons
 should use repeated warm and cold extraction workloads.
+
+## Measurement snapshot — 2026-09-14
+
+Three pinned-CPU runs used the documented Linux corpus, Pixie CLI revision
+`56163f763e344c5f7c1f328b5379da7b83baeba1`, Pixie revision
+`2a43cde62a19d7ee06c4d31e6441d63b511d0217`, GCC 13.3.0, and CPU 0 of an AMD
+Ryzen 7 8845HS under WSL2. Build time is wall-clock time and excludes Pixie's
+separate full-validation pass. Ranges are the minimum and maximum of the three
+runs; sizes are invariant.
+
+| Backend           | Archive or source bytes | Build time (s)             |
+| :---------------- | ----------------------: | -------------------------: |
+| Raw source        |         1,638,619,542   | 0.000                      |
+| Zstd L3, 128 KiB  |           293,397,778   | 8.067 [7.144, 8.390]       |
+| Pixie Huffman     |         1,164,519,472   | 40.248 [39.807, 40.281]    |
+
+Raw source is the 1,638,619,542-byte logical payload, not a self-contained
+archive: it excludes native filesystem path and mode metadata. The Zstd size
+includes its 9,530,612-byte index; the Pixie size includes all metadata.
+
+The direct-API line workload mounted each archive once, ran an untimed
+correctness/warmup pass, then extracted 1,000 deterministic random 10-line
+ranges five times (`--seed 42`). Each backend returned the same 1,447,475
+aggregate bytes and hash. The raw backend reopened and read each complete
+source file for every query before scanning it for the selected lines. These
+are warm page-cache timings, not cold-cache or end-to-end process timings.
+
+| Backend            | Read time (µs/query)         |
+| :----------------- | ----------------------------: |
+| Raw full-file scan | 29.577 [29.374, 29.978]      |
+| Pixie Huffman      | 26.944 [26.344, 27.448]      |
+| Zstd L3, 128 KiB   | 294.388 [286.413, 310.736]   |

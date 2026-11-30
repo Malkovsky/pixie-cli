@@ -2,6 +2,7 @@
 set -eu
 
 bench=${1:?benchmark executable path is required}
+pixie=${2:?pixie executable path is required}
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT HUP INT TERM
 
@@ -36,3 +37,22 @@ cmp "$test_dir/expected-lines" "$test_dir/actual-lines"
   >"$test_dir/actual-link"
 printf 'alpha.txt' >"$test_dir/expected-link"
 cmp "$test_dir/expected-link" "$test_dir/actual-link"
+
+"$pixie" archive build \
+  --root "$test_dir/corpus" \
+  --files "$test_dir/manifest.nul" \
+  --files-format nul \
+  --output "$test_dir/archive.pixar" \
+  --build-type huffman
+
+"$bench" read-lines \
+  --root "$test_dir/corpus" \
+  --pixie "$test_dir/archive.pixar" \
+  --zstd "$test_dir/archive.zra" \
+  --queries 1 \
+  --lines 1 \
+  --repetitions 1 \
+  >"$test_dir/read-lines.json"
+grep '"raw_full_file_scan"' "$test_dir/read-lines.json" >/dev/null
+grep '"pixie_huffman"' "$test_dir/read-lines.json" >/dev/null
+grep '"zstd_blocked_l3"' "$test_dir/read-lines.json" >/dev/null

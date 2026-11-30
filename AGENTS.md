@@ -21,9 +21,8 @@ directly; do not wrap it in a CLI-specific container format.
 
 ## Dependencies
 
-CMake FetchContent pins Pixie, CLI11, simdjson, and Google Test. Pixie must
-come from its configured Git commit; do not add local-path, submodule, or
-`find_package` fallbacks. Experimental and third-party Pixie backends remain
+CMake FetchContent pins Pixie, CLI11, simdjson, and Google Test. Release builds fetch the core tag matching the CLI version. Developers can
+select a local checkout with `PIXIE_SOURCE_DIR`. Experimental and third-party Pixie backends remain
 disabled.
 
 ## Commands and compatibility
@@ -38,7 +37,7 @@ disabled.
   required when loading. Wavelet-tree artifacts are self-contained. Use
   `mmap`/`quick` loading defaults and reject trailing artifacts.
 - `rmq inspect` takes a serialized archive as its positional argument, performs
-  source-free structural validation, and accepts only output-format options.
+  source-free structural validation, and accepts output-format and load-mode options.
 - Artifact output requires a named seekable file. Rank/select supports owning
   RAM or zero-copy mmap loading; only `cartesian-hybrid-btree` currently
   supports RMQ serialization, and its deserializer always owns its metadata.

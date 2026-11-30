@@ -250,9 +250,8 @@ TEST(ApplicationTest, HelpAndVersionAreSuccessful) {
 
   const Invocation version = Invoke({"--version"});
   EXPECT_EQ(version.exit_code, 0);
-  EXPECT_NE(version.output.find("pixie 0.1.0"), std::string::npos);
-  EXPECT_NE(version.output.find("2a43cde62a19d7ee06c4d31e6441d63b511d0217"),
-            std::string::npos);
+  EXPECT_NE(version.output.find("pixie " PIXIE_CLI_VERSION), std::string::npos);
+  EXPECT_NE(version.output.find(PIXIE_CLI_PIXIE_REVISION), std::string::npos);
 }
 
 TEST(ApplicationTest, ArchiveQueryHelpDocumentsJsonLinesSchema) {
@@ -701,7 +700,7 @@ TEST(RmqTest, InspectsSerializedArchiveWithoutSourceData) {
   EXPECT_NE(invocation.output.find("\n  \""), std::string::npos);
   EXPECT_EQ(result["family"], "rmq");
   EXPECT_EQ(result["implementation"], "cartesian-hybrid-btree");
-  EXPECT_EQ(result["format_version"], 4);
+  EXPECT_EQ(result["format_version"], 1);
   EXPECT_EQ(result["value_type"], "int64");
   EXPECT_EQ(result["size"], 5);
   EXPECT_EQ(result["source_bytes"], 40);
@@ -1320,7 +1319,7 @@ TEST(FileArchiveTest, BuildsQueriesAndInspectsRepositoryArchive) {
   const Json inspection = Json::parse(inspect.output);
   EXPECT_NE(inspect.output.find("\n  \""), std::string::npos);
   EXPECT_EQ(inspection["family"], "archive");
-  EXPECT_EQ(inspection["format_version"], 5);
+  EXPECT_EQ(inspection["format_version"], 1);
   EXPECT_EQ(inspection["build_type"], "huffman");
   EXPECT_EQ(inspection["files"], 3);
   EXPECT_EQ(inspection["regular_files"], 2);
@@ -1461,6 +1460,32 @@ TEST(ApplicationTest, StopsAtFirstMalformedQueryAfterStreamingPriorResults) {
   EXPECT_EQ(Json::parse(line)["result"], Json::array({1}));
   EXPECT_FALSE(std::getline(output, line));
   EXPECT_NE(invocation.error.find("query line 2"), std::string::npos);
+}
+
+TEST(TreeCommands, ComposesMappingsAndQueriesOrderedPaths) {
+  TemporaryDirectory dir;
+  const auto tree = dir.path() + "/tree.px";
+  const auto perm = dir.path() + "/tree.perm.px";
+  ASSERT_EQ(Invoke({"tree", "convert", "-", "--to", "fc", "-o", tree},
+                   R"({"parents":[3,3,0]})")
+                .exit_code,
+            0);
+  for (const auto& mode : {"ram", "mmap"}) {
+    const auto result = Invoke(
+        {"tree", "query", tree, "--permutation", perm, "--load-mode", mode},
+        "{\"op\":\"path\",\"from\":2,\"to\":1}\n");
+    EXPECT_EQ(result.exit_code, 0) << result.error;
+    EXPECT_EQ(result.output, "{\"result\":[2,0,3,1]}\n");
+    const auto inspection =
+        Invoke({"tree", "inspect", perm, "--load-mode", mode});
+    ASSERT_EQ(inspection.exit_code, 0);
+    EXPECT_EQ(Json::parse(inspection.output)["signature"], "PXPERMUT");
+  }
+  const auto failed = Invoke({"tree", "convert", "-", "--to", "bp", "-o", tree},
+                             R"({"edges":[],"edges":[]})");
+  EXPECT_EQ(failed.exit_code, 3);
+  EXPECT_EQ(Json::parse(Invoke({"tree", "inspect", tree}).output)["signature"],
+            "PXFCTREE");
 }
 
 }  // namespace
