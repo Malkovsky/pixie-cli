@@ -27,9 +27,9 @@ disabled.
 
 ## Commands and compatibility
 
-- Rank/select, RMQ, and wavelet-tree are the v0.1 families.
+- Rank/select, RMQ, wavelet-tree, archive, and ordered trees are the CLI families.
 - JSONL fields are a public machine interface. Reject unknown fields and update
-  tests and README whenever the schema changes.
+  tests and the corresponding `schemas/` specification whenever a schema changes.
 - Query errors are fail-fast. Preserve exit-code meanings and stdout/stderr
   separation.
 - RMQ uses signed 64-bit input and zero-based half-open ranges.
@@ -44,6 +44,17 @@ disabled.
 - Compare commands require explicit implementation or wavelet build-type names
   and use local naive oracles rather than Pixie's test-only
   `include/references` tree.
+
+## Documentation routing
+
+- Keep root `README.md` as a short, human-oriented getting-started page. Never
+  append sections after `## License`, and do not expand root `README.md` for
+  routine flag or schema changes.
+- Put JSONL schemas, command reference details, serialization/validation rules,
+  and exit codes under `schemas/` (organized by core family name: `rank_select`,
+  `rmq`, `wavelet_tree`, `archive`, `tree`, plus `common.md`).
+- Keep runnable scenario guides in `examples/*/README.md` and benchmark guides
+  in `src/benchmarks/README.md`.
 
 ## Build and test
 
