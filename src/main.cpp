@@ -1,6 +1,7 @@
 #include <pixie_cli/application.h>
 
 #include <iostream>
+#include <string_view>
 
 #ifdef PIXIE_CLI_PROFILE
 #include "cpu_profile.h"
@@ -14,5 +15,11 @@ static void (*const check_profile)(int,
 #endif
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "decision-forest") {
+    // Streaming predictions and MCP replies explicitly flush at their
+    // boundaries.
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+  }
   return pixie_cli::Run(argc, argv, std::cin, std::cout, std::cerr);
 }

@@ -5,9 +5,11 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -238,6 +240,472 @@ std::string ReadBinaryFile(const std::string& path) {
   }
   return contents.str();
 }
+
+#ifdef PIXIE_CLI_FOREST
+TEST(ForestTest, ReferenceExports) {
+  const auto* path = std::getenv("PIXIE_FOREST_MANIFEST");
+  if (!path) {
+    GTEST_SKIP() << "Set PIXIE_FOREST_MANIFEST to test external exports";
+  }
+  simdjson::dom::parser parser;
+  auto manifest = parser.load(path).value();
+  for (auto entry : manifest["cases"].get_array()) {
+    auto file = std::filesystem::path(path).parent_path() /
+                entry["model"].get_string().value();
+    SCOPED_TRACE(file.string());
+    std::string rows;
+    for (auto row : entry["rows"].get_array()) {
+      rows += simdjson::to_string(row) + "\n";
+    }
+    auto result =
+        Invoke({"decision-forest", "predict", file.string(), "--source",
+                std::string(entry["framework"].get_string().value()),
+                "--batch-size", "4"},
+               rows);
+    ASSERT_EQ(result.exit_code, 0) << result.error;
+    const auto tolerance = entry["atol"].get_double().value();
+    std::istringstream lines(result.output);
+    std::string line;
+    simdjson::dom::parser scores;
+    for (auto row : entry["raw"].get_array()) {
+      ASSERT_TRUE(std::getline(lines, line));
+      auto actual = scores.parse(line).get_array().value();
+      ASSERT_EQ(actual.size(), row.get_array().value().size());
+      auto it = actual.begin();
+      for (auto value : row.get_array()) {
+        EXPECT_NEAR((*it).get_double().value(), value.get_double().value(),
+                    tolerance);
+        ++it;
+      }
+    }
+    EXPECT_FALSE(std::getline(lines, line));
+  }
+}
+
+// Small hand-written exports make the routing and affine oracles explicit.
+constexpr char kLightModel[] = R"(tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+max_feature_idx=0
+objective=regression
+feature_names=x
+
+Tree=0
+num_leaves=2
+num_cat=0
+split_feature=0
+threshold=0
+decision_type=8
+left_child=-1
+right_child=-2
+leaf_value=2 4
+shrinkage=0.1
+
+Tree=1
+num_leaves=1
+num_cat=0
+leaf_value=-1
+end of trees
+pandas_categorical:null
+)";
+
+constexpr char kDartModel[] = R"({"version":[3,1,0],"learner":{
+  "learner_model_param":{"base_score":"[5E-1]","num_class":"0","num_feature":"1"},
+  "objective":{"name":"reg:squarederror"},
+  "gradient_booster":{"name":"dart","weight_drop":[0.5,0],"gbtree":{
+    "name":"gbtree","model":{"gbtree_model_param":{"num_trees":"2"},
+    "tree_info":[0,0],"iteration_indptr":[0,1,2],"trees":[
+      {"id":0,"left_children":[1,-1,-1],"right_children":[2,-1,-1],
+       "split_indices":[0,0,0],"split_conditions":[0,2,4],"default_left":[true,false,false]},
+      {"id":1,"left_children":[-1],"right_children":[-1],
+       "split_indices":[0],"split_conditions":[7],"default_left":[0]}]}}}}})";
+
+std::istringstream McpSession(const TemporaryFile& model,
+                              const std::string& requests,
+                              std::string version = "2025-11-25") {
+  const auto run = Invoke(
+      {"decision-forest", "serve", "--mcp", "--model", model.path(), "--source",
+       "lightgbm"},
+      R"({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":")" +
+          version +
+          R"(","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+)" + requests);
+  EXPECT_EQ(run.exit_code, 0) << run.error;
+  EXPECT_TRUE(run.output.ends_with('\n'));
+  std::istringstream lines(run.output);
+  std::string line;
+  std::getline(lines, line);
+  simdjson::dom::parser parser;
+  auto reply = parser.parse(line).value();
+  EXPECT_EQ(reply["jsonrpc"].get_string().value(), "2.0");
+  EXPECT_EQ(reply["id"].get_string().value(), "init");
+  EXPECT_EQ(reply["result"]["protocolVersion"].get_string().value(), version);
+  EXPECT_TRUE(reply["result"]["capabilities"]["tools"].is_object());
+  return lines;
+}
+
+TEST(ForestTest, McpDiscoveryAndPredictions) {
+  TemporaryFile model(kLightModel);
+  for (std::string_view version :
+       {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}) {
+    SCOPED_TRACE(std::string(version));
+    auto lines = McpSession(model, R"({"jsonrpc":"2.0","id":1,"method":"ping"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"model_schema","arguments":{}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"validate_input","arguments":{"rows":[{"x":null}]}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"predict","arguments":{"rows":[[0],[null]],"accumulation":"accurate"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"predict","arguments":{"rows":[{"x":0},{"x":1}],"tree_limit":1,"accumulation":"fast"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"predict_per_tree","arguments":{"rows":[[null],[0]]}}}
+)",
+                            std::string(version));
+    simdjson::dom::parser parser, text;
+    std::string line;
+    for (int id = 1; id <= 7; ++id) {
+      SCOPED_TRACE(id);
+      ASSERT_TRUE(std::getline(lines, line));
+      auto reply = parser.parse(line).value();
+      EXPECT_EQ(reply["jsonrpc"].get_string().value(), "2.0");
+      EXPECT_EQ(reply["id"].get_int64().value(), id);
+      auto result = reply["result"].value();
+      if (id == 1) {
+        EXPECT_EQ(result.get_object().value().size(), 0u);
+        continue;
+      }
+      if (id == 2) {
+        std::set<std::string> names;
+        for (auto tool : result["tools"].get_array()) {
+          names.emplace(tool["name"].get_string().value());
+          EXPECT_EQ(tool["inputSchema"]["type"].get_string().value(), "object");
+        }
+        EXPECT_EQ(names,
+                  (std::set<std::string>{"model_schema", "validate_input",
+                                         "predict", "predict_per_tree"}));
+        continue;
+      }
+      auto block = result["content"].at(0).value();
+      EXPECT_EQ(block["type"].get_string().value(), "text");
+      auto payload =
+          text.parse(std::string(block["text"].get_string().value())).value();
+      ASSERT_TRUE(payload.is_object());
+      if (version >= "2025-06-18") {
+        EXPECT_EQ(simdjson::to_string(result["structuredContent"].value()),
+                  simdjson::to_string(payload));
+      } else {
+        EXPECT_EQ(result["structuredContent"].error(), simdjson::NO_SUCH_FIELD);
+      }
+      if (id == 3) {
+        EXPECT_GT(payload.get_object().value().size(), 0u);
+      } else if (id == 4) {
+        EXPECT_TRUE(payload["valid"].get_bool().value());
+      } else {
+        EXPECT_EQ(simdjson::to_string(payload["scores"].value()),
+                  id == 5   ? "[[1],[3]]"
+                  : id == 6 ? "[[2],[4]]"
+                            : "[[4,-1],[2,-1]]");
+      }
+    }
+    EXPECT_FALSE(std::getline(lines, line));
+  }
+}
+
+TEST(ForestTest, McpErrorsAndLimits) {
+  std::string extended(kLightModel);
+  for (int tree = 2; tree < 65; ++tree) {
+    extended.insert(extended.find("end of trees"),
+                    "Tree=" + std::to_string(tree) +
+                        "\nnum_leaves=1\nnum_cat=0\nleaf_value=-1\n");
+  }
+  TemporaryFile model(extended);
+  std::string rows = "[[0]";
+  for (int i = 1; i < 1024; ++i) {
+    rows += ",[0]";
+  }
+  auto lines = McpSession(
+      model,
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unknown","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"predict","arguments":{"rows":[[1,2]]}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"validate_input","arguments":{"rows":[{"X":1}]}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"predict","arguments":{"rows":[["NaN"]]}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"predict_per_tree","arguments":{"rows":)" +
+          rows + R"(]}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"predict","arguments":{"rows":)" +
+          rows + R"(,[0]]}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"validate_input","arguments":{"rows":)" +
+          rows + R"(]}}}
+)" + std::string(1024 * 1024, ' ') +
+          R"({"jsonrpc":"2.0","id":8,"method":"ping"}
+{"jsonrpc":"2.0","id":9,"method":"ping"}
+)");
+  simdjson::dom::parser parser;
+  std::string line;
+  for (int id = 1; id <= 9; ++id) {
+    SCOPED_TRACE(id);
+    ASSERT_TRUE(std::getline(lines, line));
+    auto reply = parser.parse(line).value();
+    EXPECT_EQ(reply["jsonrpc"].get_string().value(), "2.0");
+    if (id == 8) {
+      EXPECT_TRUE(reply["error"].is_object());
+      continue;
+    }
+    EXPECT_EQ(reply["id"].get_int64().value(), id);
+    if (id == 1) {
+      EXPECT_EQ(reply["error"]["code"].get_int64().value(), -32602);
+    } else if (id <= 6) {
+      EXPECT_TRUE(reply["result"]["isError"].get_bool().value());
+    } else if (id == 7) {
+      EXPECT_TRUE(
+          reply["result"]["structuredContent"]["valid"].get_bool().value());
+    } else {
+      EXPECT_TRUE(reply["result"].is_object());
+    }
+  }
+  EXPECT_FALSE(std::getline(lines, line));
+}
+
+TEST(ForestTest, BatchesCsvHeaderAndSparseRows) {
+  TemporaryFile model(kLightModel);
+  auto csv =
+      Invoke({"decision-forest", "predict", "--model", model.path(), "--source",
+              "lightgbm", "--input-format", "csv", "--validate-input",
+              "--batch-size", "2", "--accumulation", "accurate"},
+             "x\r\n-0\r\nNaN\n1\n");
+  ASSERT_EQ(csv.exit_code, 0) << csv.error;
+  EXPECT_EQ(csv.output, "[1]\n[3]\n[3]\n");
+  EXPECT_TRUE(csv.error.empty());
+  auto json = Invoke({"decision-forest", "predict", model.path(), "--source",
+                      "lightgbm", "--per-tree"},
+                     "[null]\n{\"indices\":[],\"values\":[]}\n");
+  ASSERT_EQ(json.exit_code, 0) << json.error;
+  EXPECT_EQ(json.output, "[4,-1]\n[2,-1]\n");
+  auto empty = Invoke(
+      {"decision-forest", "predict", model.path(), "--source", "lightgbm"});
+  EXPECT_EQ(empty.exit_code, 0) << empty.error;
+  EXPECT_TRUE(empty.output.empty());
+}
+
+TEST(ForestTest, DartFusionAndArchivePolicies) {
+  TemporaryFile model(kDartModel), archive("");
+  for (const auto* format : {"logical", "throughput", "balanced"}) {
+    auto convert = Invoke({"decision-forest", "convert", model.path(),
+                           "--source", "xgboost", "--no-fuse-weights",
+                           "--archive", format, "--output", archive.path()});
+    ASSERT_EQ(convert.exit_code, 0) << convert.error;
+    EXPECT_TRUE(convert.output.empty());
+    for (const auto* policy : {"balanced", "throughput"}) {
+      auto raw = Invoke(
+          {"decision-forest", "predict", archive.path(), "--optimization",
+           policy},
+          "[0]\n[null]\n{\"indices\":[],\"values\":[]}\n{\"indices\":[0],"
+          "\"values\":[0]}\n");
+      ASSERT_EQ(raw.exit_code, 0) << raw.error;
+      EXPECT_EQ(raw.output, "[2.5]\n[1.5]\n[1.5]\n[2.5]\n");
+      auto leaves = Invoke({"decision-forest", "predict", archive.path(),
+                            "--optimization", policy, "--per-tree"},
+                           "[0]\n");
+      EXPECT_EQ(leaves.output, "[4,7]\n") << leaves.error;
+      auto fused =
+          Invoke({"decision-forest", "predict", archive.path(),
+                  "--optimization", policy, "--per-tree", "--fuse-weights"},
+                 "[0]\n");
+      EXPECT_EQ(fused.output, "[2,0]\n") << fused.error;
+    }
+  }
+}
+
+TEST(ForestTest, CatBoostVectorsAndPrefixes) {
+  TemporaryFile model(R"({"features_info":{"float_features":[
+    {"feature_index":0,"flat_feature_index":0,"nan_value_treatment":"AsTrue"}]},
+    "scale_and_bias":[2,[10,-1]],"oblivious_trees":[
+    {"splits":[{"split_type":"FloatFeature","float_feature_index":0,"border":0}],"leaf_values":[1,2,3,4]},
+    {"splits":null,"leaf_values":[5,6]}]})");
+  auto predict = [&](std::string limit, bool per_tree = false) {
+    std::vector<std::string> args = {
+        "decision-forest", "predict",      model.path(), "--source",
+        "catboost",        "--tree-limit", limit};
+    if (per_tree) {
+      args.push_back("--per-tree");
+    }
+    return Invoke(args, "[0]\n[null]\n");
+  };
+  auto all = predict("2");
+  ASSERT_EQ(all.exit_code, 0) << all.error;
+  EXPECT_EQ(all.output, "[22,15]\n[26,19]\n");
+  EXPECT_EQ(predict("0").output, "[10,-1]\n[10,-1]\n");
+  EXPECT_EQ(predict("0", true).output, "[]\n[]\n");
+  EXPECT_EQ(predict("1", true).output, "[1,2]\n[3,4]\n");
+  EXPECT_EQ(predict("2", true).output, "[1,2,5,6]\n[3,4,5,6]\n");
+  EXPECT_EQ(predict("3").exit_code, 3);
+}
+
+TEST(ForestTest, CatBoostAsymmetricTree) {
+  TemporaryFile model(
+      R"({"features_info":{"float_features":[{"feature_index":0,"flat_feature_index":0}]},
+    "trees":[{"split":{"split_type":"FloatFeature","float_feature_index":0,"border":1},
+    "left":{"value":-1},"right":{"value":3}}]})");
+  auto scores = Invoke(
+      {"decision-forest", "predict", model.path(), "--source", "catboost"},
+      "[1]\n[2]\n");
+  EXPECT_EQ(scores.output, "[-1]\n[3]\n") << scores.error;
+}
+
+TEST(ForestTest, LightCategoriesAndUnsupportedModels) {
+  std::string categorical = R"(tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+max_feature_idx=0
+Tree=0
+num_leaves=2
+num_cat=1
+split_feature=0
+threshold=0
+decision_type=1
+left_child=-1
+right_child=-2
+leaf_value=1 2
+cat_boundaries=0 2
+cat_threshold=4 8
+end of trees
+)";
+  TemporaryFile model(categorical);
+  auto scores = Invoke(
+      {"decision-forest", "predict", model.path(), "--source", "lightgbm"},
+      "[2]\n[35]\n[34]\n[null]\n");
+  EXPECT_EQ(scores.output, "[1]\n[1]\n[2]\n[2]\n") << scores.error;
+  categorical.insert(categorical.find("num_leaves"), "is_linear=1\n");
+  TemporaryFile linear(categorical);
+  EXPECT_EQ(Invoke({"decision-forest", "predict", linear.path(), "--source",
+                    "lightgbm"})
+                .exit_code,
+            3);
+  TemporaryFile ctr(
+      R"({"features_info":{"float_features":[]},"oblivious_trees":[{"splits":[{"split_type":"OnlineCtr"}],"leaf_values":[1,2]}]})");
+  auto unsupported = Invoke(
+      {"decision-forest", "predict", ctr.path(), "--source", "catboost"});
+  EXPECT_EQ(unsupported.exit_code, 3);
+  EXPECT_NE(unsupported.error.find("tree 0: unsupported split_type"),
+            std::string::npos);
+  auto duplicate = std::string(kDartModel);
+  duplicate.insert(duplicate.find("\"id\""), "\"id\":99,");
+  TemporaryFile ambiguous(duplicate);
+  EXPECT_EQ(Invoke({"decision-forest", "predict", ambiguous.path(), "--source",
+                    "xgboost"})
+                .exit_code,
+            3);
+}
+
+TEST(ForestTest, RejectBadRowsAndOptions) {
+  TemporaryFile model(kLightModel);
+  for (const auto* row : {"[]", "[1,2]", "[false]", "[0] trailing",
+                          "{\"indices\":[0,0],\"values\":[1,2]}",
+                          "{\"indices\":[],\"values\":[],\"other\":1}"}) {
+    auto bad = Invoke({"decision-forest", "predict", model.path(), "--source",
+                       "lightgbm", "--batch-size", "1"},
+                      std::string("[1]\n") + row + "\n");
+    EXPECT_EQ(bad.exit_code, 3) << bad.error;
+    EXPECT_NE(bad.error.find("row 2"), std::string::npos) << bad.error;
+    EXPECT_EQ(bad.output, "[3]\n");
+  }
+  EXPECT_EQ(Invoke({"decision-forest", "predict", model.path(), "--source",
+                    "lightgbm", "--input-format", "csv", "--validate-input"},
+                   "y\n0\n")
+                .exit_code,
+            3);
+  EXPECT_EQ(Invoke({"decision-forest", "predict", model.path(), "--source",
+                    "lightgbm", "--input-format", "csv"},
+                   "oops\n")
+                .exit_code,
+            3);
+  EXPECT_EQ(Invoke({"decision-forest", "predict", model.path(), "--per-tree",
+                    "--accumulation", "accurate"})
+                .exit_code,
+            2);
+  EXPECT_EQ(
+      Invoke({"decision-forest", "predict", model.path(), "--batch-size", "0"})
+          .exit_code,
+      2);
+  EXPECT_EQ(
+      Invoke({"decision-forest", "predict", model.path(), "--tree-limit", "-1"})
+          .exit_code,
+      2);
+  EXPECT_EQ(Invoke({"decision-forest", "predict", model.path()}).exit_code, 3);
+}
+
+TEST(ForestTest, MissingMetadataAndInvalidArchives) {
+  TemporaryFile model(kLightModel), archive("");
+  auto convert =
+      Invoke({"decision-forest", "convert", model.path(), "--source",
+              "lightgbm", "--output", archive.path(), "--no-metadata"});
+  ASSERT_EQ(convert.exit_code, 0) << convert.error;
+  EXPECT_EQ(
+      Invoke({"decision-forest", "predict", archive.path()}, "[0]\n").output,
+      "[1]\n");
+  auto check = Invoke({"decision-forest", "predict", archive.path(),
+                       "--input-format", "csv", "--validate-input"},
+                      "x\n0\n");
+  EXPECT_EQ(check.exit_code, 3);
+  EXPECT_NE(check.error.find("metadata unavailable"), std::string::npos);
+  EXPECT_EQ(Invoke({"decision-forest", "predict", archive.path(),
+                    "--no-fuse-weights"})
+                .exit_code,
+            3);
+  const auto bytes = ReadBinaryFile(archive.path());
+  TemporaryFile extra(bytes + "!"),
+      short_file(bytes.substr(0, bytes.size() - 1));
+  EXPECT_EQ(Invoke({"decision-forest", "predict", extra.path()}).exit_code, 3);
+  EXPECT_EQ(Invoke({"decision-forest", "predict", short_file.path()}).exit_code,
+            3);
+}
+
+TEST(ForestTest, NpyRoundTripAndHeaderValidation) {
+  TemporaryFile model(kLightModel), matrix("");
+  auto make =
+      Invoke({"decision-forest", "predict", model.path(), "--source",
+              "lightgbm", "--output", matrix.path(), "--output-format", "npy"},
+             "[0]\n[1]\n");
+  ASSERT_EQ(make.exit_code, 0) << make.error;
+  EXPECT_TRUE(make.output.empty());
+  const auto bytes = ReadBinaryFile(matrix.path());
+  ASSERT_EQ(bytes.size(), 128 + 2 * sizeof(double));
+  EXPECT_NE(bytes.find("(2, 1)"), std::string::npos);
+  const double expected[] = {1, 3};
+  EXPECT_EQ(
+      bytes.substr(128),
+      std::string(reinterpret_cast<const char*>(expected), sizeof(expected)));
+  auto score = [&](const std::string& data) {
+    return Invoke(
+        {"decision-forest", "predict", model.path(), "--source", "lightgbm",
+         "--input-format", "npy", "--output-format", "npy"},
+        data);
+  };
+  auto out = score(bytes);
+  ASSERT_EQ(out.exit_code, 0) << out.error;
+  EXPECT_EQ(out.output.substr(128),
+            bytes.substr(136, 8) + bytes.substr(136, 8));
+  EXPECT_EQ(score(bytes + "x").exit_code, 3);
+  auto matrix8 = bytes.substr(0, 128);
+  matrix8.replace(matrix8.find("<f8"), 3, "|i1");
+  matrix8.append("\x00\x01", 2);
+  EXPECT_EQ(score(matrix8).output, bytes);
+  auto empty = bytes.substr(0, 128);
+  empty.replace(empty.find("(2, 1)"), 6, "(0, 1)");
+  EXPECT_EQ(score(empty).output, empty);
+  EXPECT_EQ(score(bytes.substr(0, bytes.size() - 1)).exit_code, 3);
+  for (const auto& [from, to] : std::map<std::string, std::string>{
+           {"<f8", "|O8"}, {"False", "True "}, {"(2, 1)", "(2, 2)"}}) {
+    auto bad = bytes;
+    bad.replace(bad.find(from), from.size(), to);
+    EXPECT_EQ(score(bad).exit_code, 3);
+  }
+  EXPECT_EQ(Invoke({"decision-forest", "predict", model.path(), "--source",
+                    "lightgbm", "--output-format", "npy"},
+                   "[0]\n")
+                .exit_code,
+            3);
+}
+#endif
 
 TEST(ApplicationTest, HelpAndVersionAreSuccessful) {
   const Invocation help = Invoke({"--help"});
