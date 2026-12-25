@@ -1,6 +1,6 @@
 # Decision forests
 
-`pixie decision-forest` converts exported forests to Pixie archives and scores rows in batches or through an MCP server without loading a training framework. Build with `PIXIE_SOURCE_DIR` set to an absolute path to a core checkout containing `pixie/decision_tree/model.h`. The pinned release does not provide this command.
+`pixie decision-forest` converts exported forests to Pixie archives and scores rows in batches or through an MCP server. The command is included in `pixie-cli` 1.3.0 and requires no training framework.
 
 For example, this one-feature CatBoost tree returns -1 on the left and 3 on the right:
 
@@ -43,7 +43,7 @@ Rows must contain exactly the model's feature count in original column order. Us
 
 * `jsonl` (default): one array per line, e.g. `[1,0,null]`. `null` represents NaN. Sparse rows use exactly `{"indices":[0,2],"values":[0,null]}` with equal-length arrays and strictly increasing zero-based indices. Omitted entries default to NaN for XGBoost and zero for LightGBM. `--sparse-default nan|zero` overrides this and is required for other sources or unavailable source metadata. Explicit zeros and NaNs are retained.
 * `csv`: one unquoted comma-separated numeric row per line. Use `NaN` for missing values. By default there is no header. `--validate-input` requires a CSV header that matches the stored feature names in order. Missing name metadata is an error.
-* `npy`: a single 2-D C-order NumPy array, versions 1.0 through 3.0, with a standard single-quoted header of at most 64 KiB. Supported types are little-endian float32/64 and signed or unsigned integers of 1, 2, 4 or 8 bytes. Numeric inputs pass through double before conversion to model precision.
+* `npy`: a single 2-D C-order NumPy array, versions 1.0 through 3.0, with a standard single-quoted header of at most 64 KiB. Supported types are little-endian float32/64 and signed or unsigned integers of 1, 2, 4 or 8 bytes. Matching float32 or float64 batches go directly into the scoring buffer. Other inputs pass through double before conversion to model precision.
 
 `--tree-limit K` selects the first K physical trees in source order, independent of boosting rounds. The default selects all trees. Aggregate predictions are raw double scores: bias plus scale times the weighted sum, without renormalization or objective transformations. K = 0 returns bias. `--accumulation fast|accurate` selects aggregate summation (default `fast`).
 
