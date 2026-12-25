@@ -1,13 +1,13 @@
 # pixie-cli
 
-`pixie-cli` is a command-line tool for building, querying, inspecting, and saving succinct data structures and compressed file archives with [Pixie](https://github.com/Malkovsky/pixie).
+`pixie-cli` uses [Pixie](https://github.com/Malkovsky/pixie) to query succinct data structures, work with compressed archives, and run inference on trained decision forests.
 
 ## Install
 
 Install the prebuilt Linux x86-64 binary matched to your CPU profile:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Malkovsky/pixie-cli/v1.2.0/scripts/install.sh | sh -s -- --version v1.2.0
+curl -fsSL https://raw.githubusercontent.com/Malkovsky/pixie-cli/v1.2.0/scripts/install.sh | sh
 ```
 
 The installer verifies the SHA-256 checksum and places `pixie` in `/usr/local/bin` if writable, or in `~/.local/bin`. For a user install, add `~/.local/bin` to your `PATH`. Set `PIXIE_CLI_INSTALL_DIR` to pick another directory, or pass `--profile sse2` for the baseline build.
@@ -36,12 +36,24 @@ Output:
 {"result":[2,0,3,1]}
 ```
 
-All query commands read JSON Lines (one JSON object per line) from stdin or a file and write JSON results to stdout.
+Tree queries read one JSON object per line from stdin or a file and write JSON results to stdout.
+
+## Decision forest inference
+
+Use `pixie-cli` 1.3.0 or later, or build this checkout from source. Given a LightGBM text export and a NumPy matrix with one sample per row in training order, convert the model once and reuse it for prediction:
+
+```sh
+pixie decision-forest convert --model model.txt --source lightgbm --output model.px
+pixie decision-forest predict --model model.px --input samples.npy --input-format npy --output scores.npy --output-format npy
+```
+
+The output contains raw scores before any probability or class conversion. You can also load `model.px` in [pixie-py](https://github.com/Malkovsky/pixie-py).
 
 ## Command families
 
 Run `pixie --help` or `pixie <family> --help` for full option lists. Detailed JSONL query schemas, serialization rules, and exit codes live under [`schemas/`](schemas/README.md):
 
+- **Decision forests (`decision-forest`)**: [import LightGBM, XGBoost or CatBoost models](schemas/forest.md), stream JSONL, CSV or NumPy batches, or [serve a resident model over MCP](schemas/forest.md#mcp-over-stdio).
 - **Ordered trees (`tree`)**: convert JSON or Pixie trees between BP, DFUDS, LOUDS, and ForestCover, query navigation and paths, inspect artifacts, print terminal diagrams, or export Graphviz DOT. See [`schemas/tree.md`](schemas/tree.md).
 - **Repository archives (`archive`)**: pack regular files and symlinks into one self-contained byte wavelet-tree archive and extract whole files or line ranges without full decompression. See [`schemas/archive.md`](schemas/archive.md) and [`examples/archive`](examples/archive/README.md).
 - **Wavelet trees (`wt` / `wavelet-tree`)**: build standard or Huffman-shaped indexes over UTF-8 text, raw bytes, or integers and run `rank`, `select`, and `segment` queries. See [`schemas/wavelet_tree.md`](schemas/wavelet_tree.md).

@@ -2,6 +2,9 @@
 
 #include "terminal_color.h"
 #include "tree_commands.h"
+#ifdef PIXIE_CLI_FOREST
+#include "forest_commands.h"
+#endif
 #ifdef PIXIE_CLI_PROFILE
 #include "cpu_profile.h"
 #endif
@@ -3073,6 +3076,9 @@ int Run(int argc,
   app.require_subcommand(1);
 
   TreeCommands trees(app);
+#ifdef PIXIE_CLI_FOREST
+  ForestCommands forests(app);
+#endif
   CommandOptions rank_build_options;
   CommandOptions rank_query_options;
   CommandOptions rank_inspect_options;
@@ -3442,6 +3448,18 @@ int Run(int argc,
   }
 
   try {
+#ifdef PIXIE_CLI_FOREST
+    if (*forests.group) {
+      try {
+        forests.run(standard_input, standard_output);
+      } catch (const std::logic_error& e) {
+        throw InvalidInput(e.what());
+      } catch (const simdjson::simdjson_error& e) {
+        throw InvalidInput(e.what());
+      }
+      return kSuccess;
+    }
+#endif
     if (*trees.group) {
       try {
         trees.run(standard_input, standard_output, color);

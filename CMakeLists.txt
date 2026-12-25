@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(pixie_cli VERSION 1.2.0 LANGUAGES CXX)
+project(pixie_cli VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -50,7 +50,7 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(pixie CLI11 simdjson)
 
-# Core v1.2.0 generates its BP and DFUDS lookup tables at compile time.
+# Core generates its BP and DFUDS lookup tables at compile time.
 target_compile_options(pixie INTERFACE
     "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-fconstexpr-steps=8388608>")
 
@@ -91,6 +91,8 @@ if(PIXIE_SOURCE_DIR OR FETCHCONTENT_SOURCE_DIR_PIXIE)
     endif()
 endif()
 add_library(pixie_cli_core STATIC src/application.cpp src/tree_commands.cpp)
+target_sources(pixie_cli_core PRIVATE src/forest_commands.cpp src/forest_import.cpp src/forest_npy.cpp src/forest_mcp.cpp)
+target_compile_definitions(pixie_cli_core PUBLIC PIXIE_CLI_FOREST)
 if(TARGET pixie_cpu)
     target_link_libraries(pixie_cli_core PUBLIC pixie_cpu)
     target_compile_options(pixie_cli_core PRIVATE ${pixie_profile_flags})

@@ -4,7 +4,7 @@ This document describes behavior shared across `pixie-cli` command families: JSO
 
 ## JSON Lines (JSONL) queries and output
 
-Query commands read one JSON object per line from stdin (or from a query file where supported) and write one JSON object per query to stdout. Diagnostics are written to stderr.
+Query commands read one JSON object per line from stdin (or from a query file where supported) and write one JSON object per query to stdout. Diagnostics are written to stderr. [Decision forest prediction](forest.md#rows-and-scores) uses feature rows and score arrays instead. [MCP serving](forest.md#mcp-over-stdio) uses JSON-RPC over stdio.
 
 - Blank query lines are ignored.
 - Malformed JSON records, unknown fields, and out-of-domain queries fail immediately.
