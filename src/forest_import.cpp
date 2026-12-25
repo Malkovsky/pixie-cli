@@ -70,7 +70,9 @@ void AppendLightTree(LightGBMModel& model, const Fields& fields) {
       throw std::invalid_argument("out-of-order Tree index");
     }
     auto& tree = model.trees.emplace_back();
-    tree.is_linear = (fields.contains("is_linear") && Count(fields, "is_linear") != 0) || fields.contains("leaf_coeff") || fields.contains("leaf_features");
+    tree.is_linear =
+        (fields.contains("is_linear") && Count(fields, "is_linear") != 0) ||
+        fields.contains("leaf_coeff") || fields.contains("leaf_features");
     tree.split_feature = Tokens<std::int32_t>(fields, "split_feature");
     tree.decision_type = Tokens<std::int32_t>(fields, "decision_type");
     tree.left_child = Tokens<std::int32_t>(fields, "left_child");
@@ -177,11 +179,16 @@ LightGBMModel ReadLightGBM(const std::string& path) {
 // DOM lookup would otherwise silently select the first of conflicting fields.
 void CheckUniqueKeys(Json value) {
   if (value.is_array()) {
-    for (auto child : value.get_array()) CheckUniqueKeys(child);
+    for (auto child : value.get_array()) {
+      CheckUniqueKeys(child);
+    }
   } else if (value.is_object()) {
     std::set<std::string_view> keys;
     for (auto field : value.get_object()) {
-      if (!keys.insert(field.key).second) throw std::invalid_argument("duplicate field " + std::string(field.key));
+      if (!keys.insert(field.key).second) {
+        throw std::invalid_argument("duplicate field " +
+                                    std::string(field.key));
+      }
       CheckUniqueKeys(field.value);
     }
   }
@@ -348,7 +355,9 @@ XGBoostModel ReadXGBoost(Json root) {
   model.weight_drop = OptionalArray<float>(booster, "weight_drop");
   if (model.booster == "dart") {
     booster = Field(booster, "gbtree");
-    if (Has(booster,"name") && Get<std::string>(booster,"name")!="gbtree") throw std::invalid_argument("unsupported dart.gbtree.name");
+    if (Has(booster, "name") && Get<std::string>(booster, "name") != "gbtree") {
+      throw std::invalid_argument("unsupported dart.gbtree.name");
+    }
   }
   const auto forest = Field(booster, "model");
   const auto info = Field(forest, "gbtree_model_param");
