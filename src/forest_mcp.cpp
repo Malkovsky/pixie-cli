@@ -13,6 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "forest_scorer.h"
+
 namespace pixie_cli {
 namespace {
 using namespace std::string_view_literals;
@@ -206,18 +208,13 @@ struct Session {
       return R"({"valid":true})";
     }
     const bool parts = name == "predict_per_tree";
-    size_t cols =
-        parts ? model.tree_output_offsets()[limit] : model.output_count();
+    const ForestScorer scorer(model, limit, parts, mode);
+    const auto cols = scorer.columns();
     if (cols > kScores / n) {
       throw std::invalid_argument(
           "Reduce batch or tree_limit to fit 65536 scores");
     }
-    scores.resize(n * cols);
-    if (parts) {
-      model.predict_per_tree<T>(input, n, width, scores, limit);
-    } else {
-      model.predict<T>(input, n, width, scores, mode, limit);
-    }
+    scorer.score(input, n, scores);
     std::string result = R"({"scores":[)";
     for (size_t i = 0; i < n; i++) {
       if (i) {

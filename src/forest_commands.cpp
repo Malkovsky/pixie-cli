@@ -11,15 +11,57 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "forest_import.h"
 #include "forest_mcp.h"
 #include "forest_npy.h"
+#include "forest_scorer.h"
 
 namespace pixie_cli {
-namespace {
 using namespace pixie::decision_tree;
+
+ForestScorer::ForestScorer(const Model& model,
+                           std::size_t limit,
+                           bool per_tree,
+                           Accumulation accumulation)
+    : model_(model),
+      limit_(limit),
+      per_tree_(per_tree),
+      accumulation_(accumulation) {
+  if (limit > model.tree_count()) {
+    throw std::invalid_argument("--tree-limit exceeds tree count");
+  }
+  columns_ =
+      per_tree ? model.tree_output_offsets()[limit] : model.output_count();
+}
+
+template <class T>
+void ForestScorer::score(const std::vector<T>& data,
+                         std::size_t rows,
+                         std::vector<double>& scores) const {
+  if (rows && columns_ > scores.max_size() / rows) {
+    throw std::invalid_argument("score shape overflow");
+  }
+  scores.resize(rows * columns_);
+  if (per_tree_) {
+    model_.predict_per_tree<T>(data, rows, model_.feature_count(), scores,
+                               limit_);
+  } else {
+    model_.predict<T>(data, rows, model_.feature_count(), scores, accumulation_,
+                      limit_);
+  }
+}
+
+template void ForestScorer::score(const std::vector<float>&,
+                                  std::size_t,
+                                  std::vector<double>&) const;
+template void ForestScorer::score(const std::vector<double>&,
+                                  std::size_t,
+                                  std::vector<double>&) const;
+
+namespace {
 
 void ParseCsv(std::string_view line, std::vector<double>& values) {
   for (;;) {
@@ -119,20 +161,18 @@ void WriteScores(std::ostream& output,
   }
 }
 
+template <class T>
 void Predict(const ForestCommands& options,
              const Model& model,
              std::istream& input,
              std::ostream& output) {
   const auto width = model.feature_count();
   const auto limit = options.tree_limit.value_or(model.tree_count());
-  if (limit > model.tree_count()) {
-    throw std::invalid_argument("--tree-limit exceeds tree count");
-  }
-  const auto columns = options.per_tree ? model.tree_output_offsets()[limit]
-                                        : model.output_count();
   const auto accumulation = options.accumulation == "fast"
                                 ? Accumulation::Fast
                                 : Accumulation::Accurate;
+  const ForestScorer scorer(model, limit, options.per_tree, accumulation);
+  const auto columns = scorer.columns();
   std::optional<double> fill;
   if (options.sparse_default == "nan" ||
       (options.sparse_default.empty() &&
@@ -190,104 +230,11 @@ void Predict(const ForestCommands& options,
     WriteNpyHeader(output, npy ? npy->rows : 0, columns);
   }
 
-  simdjson::dom::parser parser;
-  std::vector<double> values, scores;
-  std::vector<float> narrow;
-  const bool direct = npy && npy->dtype == (model.is_float32() ? "<f4" : "<f8");
+  std::vector<double> scores;
+  std::vector<T> batch;
   std::size_t total = 0;
-  while (true) {
-    std::size_t count = 0;
-    if (direct) {
-      count = std::min(options.batch_size, npy->rows - total);
-      auto read_batch = [&]<class T>(std::vector<T>& data) {
-        if (!width || !count) {
-          return;
-        }
-        if (count > data.max_size() / width ||
-            count > std::numeric_limits<std::streamsize>::max() / sizeof(T) /
-                        width) {
-          throw std::invalid_argument("npy batch overflow");
-        }
-        data.resize(count * width);
-        if (!input.read(reinterpret_cast<char*>(data.data()),
-                        data.size() * sizeof(T))) {
-          const auto row = total + input.gcount() / sizeof(T) / width + 1;
-          throw std::invalid_argument("row " + std::to_string(row) +
-                                      ": truncated npy data");
-        }
-      };
-      if (model.is_float32()) {
-        read_batch(narrow);
-      } else {
-        read_batch(values);
-      }
-      total += count;
-    }
-    while (!direct && count < options.batch_size) {
-      if (npy ? total == npy->rows : !std::getline(input, line)) {
-        break;
-      }
-      ++total;
-      const auto base = values.size();
-      try {
-        if (npy) {
-          npy->append_row(input, values);
-        } else if (options.input_format == "csv") {
-          if (line.ends_with('\r')) {
-            line.pop_back();
-          }
-          ParseCsv(line, values);
-        } else {
-          ParseJson(parser.parse(line).value(), width, fill, values);
-        }
-        if (values.size() - base != width) {
-          throw std::invalid_argument("expected " + std::to_string(width) +
-                                      " features");
-        }
-      } catch (const std::exception& e) {
-        throw std::invalid_argument("row " + std::to_string(total) + ": " +
-                                    e.what());
-      }
-      ++count;
-    }
-    if (input.bad() || (input.fail() && !input.eof())) {
-      throw std::invalid_argument("failed to read feature data");
-    }
-    if (!count) {
-      break;
-    }
-    if (columns > scores.max_size() / count) {
-      throw std::invalid_argument("score shape overflow");
-    }
-    scores.resize(count * columns);
-    const auto score = [&]<class T>(const std::vector<T>& data) {
-      if (options.per_tree) {
-        model.predict_per_tree(std::span<const T>(data), count, width, scores,
-                               limit);
-      } else {
-        model.predict(std::span<const T>(data), count, width, scores,
-                      accumulation, limit);
-      }
-    };
-    if (direct && model.is_float32()) {
-      score(narrow);
-    } else if (model.is_float32()) {
-      narrow.clear();
-      narrow.reserve(values.size());
-      for (double value : values) {
-        if (std::isfinite(value) &&
-            std::abs(value) > std::numeric_limits<float>::max()) {
-          throw std::invalid_argument(
-              "row " +
-              std::to_string(total - count + 1 + narrow.size() / width) +
-              ": feature outside float32 range");
-        }
-        narrow.push_back(static_cast<float>(value));
-      }
-      score(narrow);
-    } else {
-      score(values);
-    }
+  auto emit = [&](const auto& data, std::size_t count) {
+    scorer.score(data, count, scores);
     if (!binary) {
       for (std::size_t i = 0; i < scores.size(); ++i) {
         if (!std::isfinite(scores[i])) {
@@ -304,8 +251,70 @@ void Predict(const ForestCommands& options,
     if (!output) {
       throw std::runtime_error("failed to write scores");
     }
-    if (!direct) {
+  };
+  if (npy && npy->dtype == (sizeof(T) == 4 ? "<f4" : "<f8")) {
+    while (total < npy->rows) {
+      const auto count = std::min(options.batch_size, npy->rows - total);
+      npy->read_batch(input, batch, count, total);
+      total += count;
+      emit(batch, count);
+    }
+  } else {
+    simdjson::dom::parser parser;
+    std::vector<double> values;
+    while (true) {
       values.clear();
+      std::size_t count = 0;
+      while (count < options.batch_size) {
+        if (npy ? total == npy->rows : !std::getline(input, line)) {
+          break;
+        }
+        ++total;
+        const auto base = values.size();
+        try {
+          if (npy) {
+            npy->append_row(input, values);
+          } else if (options.input_format == "csv") {
+            if (line.ends_with('\r')) {
+              line.pop_back();
+            }
+            ParseCsv(line, values);
+          } else {
+            ParseJson(parser.parse(line).value(), width, fill, values);
+          }
+          if (values.size() - base != width) {
+            throw std::invalid_argument("expected " + std::to_string(width) +
+                                        " features");
+          }
+        } catch (const std::exception& e) {
+          throw std::invalid_argument("row " + std::to_string(total) + ": " +
+                                      e.what());
+        }
+        ++count;
+      }
+      if (input.bad() || (input.fail() && !input.eof())) {
+        throw std::invalid_argument("failed to read feature data");
+      }
+      if (!count) {
+        break;
+      }
+      if constexpr (std::is_same_v<T, float>) {
+        batch.clear();
+        batch.reserve(values.size());
+        for (double value : values) {
+          if (std::isfinite(value) &&
+              std::abs(value) > std::numeric_limits<float>::max()) {
+            throw std::invalid_argument(
+                "row " +
+                std::to_string(total - count + 1 + batch.size() / width) +
+                ": feature outside float32 range");
+          }
+          batch.push_back(static_cast<float>(value));
+        }
+        emit(batch, count);
+      } else {
+        emit(values, count);
+      }
     }
   }
   if (npy && (input.peek() != std::char_traits<char>::eof() || input.bad())) {
@@ -423,8 +432,15 @@ void ForestCommands::run(std::istream& input, std::ostream& output) const {
     writer.finish();
     return;
   }
+  // Keep file I/O independent of the inference batch size, even for one row.
+  constexpr std::size_t kBufferBytes = 64 * 1024;
+  std::vector<char> read_buffer, write_buffer;
   std::ifstream file;
   if (input_path != "-") {
+    if (input_format == "npy" && std::filesystem::is_regular_file(input_path)) {
+      read_buffer.resize(kBufferBytes);
+      file.rdbuf()->pubsetbuf(read_buffer.data(), read_buffer.size());
+    }
     file.open(input_path, std::ios::binary);
     if (!file) {
       throw std::invalid_argument("cannot open input file '" + input_path +
@@ -433,12 +449,17 @@ void ForestCommands::run(std::istream& input, std::ostream& output) const {
   }
   std::ofstream destination;
   if (output_path != "-") {
+    if (output_format == "npy") {
+      write_buffer.resize(kBufferBytes);
+      destination.rdbuf()->pubsetbuf(write_buffer.data(), write_buffer.size());
+    }
     destination.open(output_path, std::ios::binary);
     if (!destination) {
       throw std::runtime_error("cannot open output file '" + output_path + "'");
     }
   }
-  Predict(*this, forest, file.is_open() ? file : input,
+  const auto predict = forest.is_float32() ? Predict<float> : Predict<double>;
+  predict(*this, forest, file.is_open() ? file : input,
           destination.is_open() ? destination : output);
   if (destination.is_open()) {
     destination.close();
